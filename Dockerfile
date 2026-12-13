@@ -4,7 +4,7 @@
 # ============================================================
 
 # ---------- Stage 1: 构建环境 ----------
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.98-bookworm AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/usr/local/cargo \

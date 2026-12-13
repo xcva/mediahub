@@ -212,7 +212,7 @@ docker compose down          # 数据保留在 ./data
 ## 7. 本地开发（不使用 Docker）
 
 ```bash
-# 依赖：Rust 1.88+、wasm32-unknown-unknown target、dx 0.7.10、Node.js（仅构建 Tailwind）
+# 依赖：Rust 1.89+、wasm32-unknown-unknown target、dx 0.7.10、Node.js（仅构建 Tailwind）
 rustup target add wasm32-unknown-unknown
 cargo install dioxus-cli --version 0.7.10 --locked
 npm install
