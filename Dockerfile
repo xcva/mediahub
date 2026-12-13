@@ -12,14 +12,18 @@ ENV CARGO_HOME=/usr/local/cargo \
 # Alpine 基础工具：
 #  - build-base：gcc/g++/make/musl-dev，用于编译 rusqlite 的 SQLite C 源码
 #    及 Dioxus CLI 在 musl 下 vendored 编译的 libgit2/mozjpeg 等
-#  - pkgconf / perl：部分 crate 构建脚本所需
+#  - openssl-dev：dioxus-cli 依赖树间接引入 openssl-sys（git2/cargo-generate），
+#    musl 下需系统 OpenSSL 头文件与静态库
+#  - pkgconf / perl：crate 构建脚本所需（openssl-sys 用 pkg-config 定位 OpenSSL）
 #  - python3：prepare-assets.py 后处理静态资源
 #  - ca-certificates / git：下载 wasm-bindgen、esbuild 及拉取依赖
-# 注：项目与 Dioxus CLI 均使用 rustls，无需系统 openssl/libssl
 RUN apk add --no-cache \
-        build-base pkgconf perl \
+        build-base pkgconf perl openssl-dev \
         python3 ca-certificates git \
     && rm -rf /var/cache/apk/*
+
+# musl 目标下让 openssl-sys 链接静态库，避免运行时依赖 .so
+ENV OPENSSL_STATIC=1
 
 # wasm 目标 + Dioxus CLI
 RUN rustup target add wasm32-unknown-unknown \
