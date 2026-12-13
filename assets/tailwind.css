@@ -1,0 +1,38 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html { -webkit-font-smoothing: antialiased; }
+.material-symbols-outlined {
+  display: inline-block; width: 1em; height: 1em; line-height: 1 !important;
+  box-sizing: content-box; overflow: hidden; white-space: nowrap;
+  direction: ltr; vertical-align: middle;
+  font-family: 'Material Symbols Outlined'; font-weight: normal; font-style: normal;
+  letter-spacing: normal; text-transform: none;
+}
+/* 保存提示：显示约 2 秒后淡出，对应设计稿的 setTimeout(2000) */
+@keyframes mh-flash { 0%,75% { opacity: 1; } 100% { opacity: 0; } }
+.mh-flash { animation: mh-flash 2s ease-out forwards; }
+
+/* 预览弹窗出场：轻微放大 + 上浮淡入 */
+@keyframes mh-modal-in {
+  from { opacity: 0; transform: translateY(18px) scale(0.96); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+.mh-modal-in { animation: mh-modal-in 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+
+/* 左右切换：下一张从右侧滑入，上一张从左侧滑入 */
+@keyframes mh-slide-next {
+  from { opacity: 0; transform: translateX(28px); }
+  to   { opacity: 1; transform: translateX(0); }
+}
+@keyframes mh-slide-prev {
+  from { opacity: 0; transform: translateX(-28px); }
+  to   { opacity: 1; transform: translateX(0); }
+}
+.mh-slide-next { animation: mh-slide-next 280ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.mh-slide-prev { animation: mh-slide-prev 280ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .mh-modal-in, .mh-slide-next, .mh-slide-prev { animation: none; }
+}

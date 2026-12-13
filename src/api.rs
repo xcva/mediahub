@@ -1,0 +1,259 @@
+//! Server Functions：前端调用的全部接口。
+//! 鉴权在服务端完成，前端只拿到业务数据或模糊错误提示。
+use crate::models::Work;
+use dioxus::prelude::*;
+
+#[cfg(feature = "server")]
+use crate::auth::{AuthState, LoginError};
+#[cfg(feature = "server")]
+use dioxus_fullstack_core::FullstackContext;
+#[cfg(feature = "server")]
+const SESSION_COOKIE: &str = "mh_session";
+
+/// 进程级单例：server functions 在独立 HTTP 请求中执行，拿不到 Dioxus
+/// 组件树的 context，因此用 OnceLock 承载共享状态（单容器单进程场景）。
+#[cfg(feature = "server")]
+static AUTH_STATE: std::sync::OnceLock<AuthState> = std::sync::OnceLock::new();
+
+#[cfg(feature = "server")]
+pub fn init_auth_state(state: AuthState) {
+    let _ = AUTH_STATE.set(state);
+}
+
+#[cfg(feature = "server")]
+fn auth() -> ServerFnResult<AuthState> {
+    AUTH_STATE.get().cloned().ok_or_else(|| ServerFnError::new("服务未初始化"))
+}
+
+/// 读取当前请求里的会话 Cookie
+#[cfg(feature = "server")]
+fn session_from_ctx(ctx: &FullstackContext) -> Option<String> {
+    let parts = ctx.parts_mut();
+    let raw = parts.headers.get(http::header::COOKIE)?.to_str().ok()?;
+    for pair in raw.split(';') {
+        let mut kv = pair.splitn(2, '=');
+        if kv.next()?.trim() == SESSION_COOKIE {
+            return Some(kv.next()?.trim().to_string());
+        }
+    }
+    None
+}
+
+#[cfg(feature = "server")]
+fn set_cookie(state: &AuthState, value: String, max_age: i64) {
+    let ctx = FullstackContext::current().expect("server fn context");
+    let mut cookie = format!(
+        "{}={}; Path={}; HttpOnly; SameSite=Lax; Max-Age={}",
+        SESSION_COOKIE,
+        value,
+        state.cfg.cookie_path(),
+        max_age.max(0),
+    );
+    if state.cfg.cookie_secure {
+        cookie.push_str("; Secure");
+    }
+    ctx.add_response_header(
+        http::header::SET_COOKIE,
+        http::HeaderValue::from_str(&cookie).unwrap_or_else(|_| http::HeaderValue::from_static("")),
+    );
+}
+
+#[cfg(feature = "server")]
+fn require_auth() -> ServerFnResult<AuthState> {
+    let state = auth()?;
+    let ctx = FullstackContext::current().ok_or_else(|| ServerFnError::new("无请求上下文"))?;
+    let ok = session_from_ctx(&ctx)
+        .map(|v| state.verify_session(&v))
+        .unwrap_or(false);
+    if !ok {
+        return Err(ServerFnError::new("登录已过期，请重新登录"));
+    }
+    Ok(state)
+}
+
+// ==================== 登录 / 会话 ====================
+
+/// 登录。成功返回 true 并写入会话 Cookie；失败返回模糊提示或封禁剩余秒数。
+#[server(prefix = "/api")]
+pub async fn login(username: String, password: String) -> ServerFnResult<bool> {
+    let state = auth()?;
+    let ctx = FullstackContext::current().ok_or_else(|| ServerFnError::new("无请求上下文"))?;
+    let ip = state.client_ip(&ctx);
+    match state.login(&ip, &username, &password) {
+        Ok(()) => {
+            let token = state.make_session(&username);
+            let max_age = state.cfg.session_hours * 3600;
+            set_cookie(&state, token, max_age);
+            Ok(true)
+        }
+        Err(LoginError::Banned(secs)) => Err(ServerFnError::new(format!(
+            "尝试次数过多，请在 {} 秒后重试",
+            secs.max(1)
+        ))),
+        Err(e) => Err(ServerFnError::new(e.message())),
+    }
+}
+
+#[server(prefix = "/api")]
+pub async fn logout() -> ServerFnResult<bool> {
+    let state = auth()?;
+    // Max-Age=0 立即过期
+    set_cookie(&state, String::new(), 0);
+    Ok(true)
+}
+
+/// 前端启动时探测登录态
+#[server(prefix = "/api")]
+pub async fn check_auth() -> ServerFnResult<bool> {
+    let state = auth()?;
+    let ctx = FullstackContext::current().ok_or_else(|| ServerFnError::new("无请求上下文"))?;
+    Ok(session_from_ctx(&ctx)
+        .map(|v| state.verify_session(&v))
+        .unwrap_or(false))
+}
+
+// ==================== 作品 CRUD ====================
+
+#[server(prefix = "/api")]
+pub async fn list_works(featured_only: bool) -> ServerFnResult<Vec<Work>> {
+    let state = if featured_only {
+        auth()?
+    } else {
+        require_auth()?
+    };
+    state
+        .db
+        .list_works(featured_only)
+        .map_err(|e| ServerFnError::new(format!("读取作品失败: {e}")))
+}
+
+#[server(prefix = "/api")]
+pub async fn create_work(mut work: Work) -> ServerFnResult<i64> {
+    let state = require_auth()?;
+    if work.year.is_empty() {
+        work.year = chrono::Utc::now().format("%Y.%m").to_string();
+    }
+    state
+        .db
+        .create_work(&work)
+        .map_err(|e| ServerFnError::new(format!("添加作品失败: {e}")))
+}
+
+#[server(prefix = "/api")]
+pub async fn update_work(work: Work) -> ServerFnResult<bool> {
+    let state = require_auth()?;
+    state
+        .db
+        .update_work(&work)
+        .map_err(|e| ServerFnError::new(format!("更新作品失败: {e}")))?;
+    Ok(true)
+}
+
+#[server(prefix = "/api")]
+pub async fn delete_work(id: i64) -> ServerFnResult<bool> {
+    let state = require_auth()?;
+    state
+        .db
+        .delete_work(id)
+        .map_err(|e| ServerFnError::new(format!("删除作品失败: {e}")))?;
+    Ok(true)
+}
+
+#[server(prefix = "/api")]
+pub async fn set_work_featured(id: i64, featured: bool) -> ServerFnResult<bool> {
+    let state = require_auth()?;
+    state
+        .db
+        .set_work_featured(id, featured)
+        .map_err(|e| ServerFnError::new(format!("更新展示状态失败: {e}")))?;
+    Ok(true)
+}
+
+// ==================== 设置 ====================
+
+#[server(prefix = "/api")]
+pub async fn get_settings() -> ServerFnResult<std::collections::HashMap<String, String>> {
+    let state = require_auth()?;
+    state
+        .db
+        .all_settings()
+        .map_err(|e| ServerFnError::new(format!("读取设置失败: {e}")))
+}
+
+#[server(prefix = "/api")]
+pub async fn save_settings(settings: std::collections::HashMap<String, String>) -> ServerFnResult<bool> {
+    let state = require_auth()?;
+    for (k, v) in settings {
+        state
+            .db
+            .set_setting(&k, &v)
+            .map_err(|e| ServerFnError::new(format!("保存设置失败: {e}")))?;
+    }
+    Ok(true)
+}
+
+/// 上传本地图片，返回可直接给 asset() 使用的相对路径。
+/// 文件写入数据库同级的 uploads 目录，随数据卷一起持久化。
+#[server(prefix = "/api")]
+pub async fn upload_asset(name: String, bytes: Vec<u8>) -> ServerFnResult<String> {
+    let state = require_auth()?;
+
+    if bytes.is_empty() {
+        return Err(ServerFnError::new("文件为空"));
+    }
+    // 单张图片限制 12 MB，避免超大请求占满内存/磁盘
+    if bytes.len() > 12 * 1024 * 1024 {
+        return Err(ServerFnError::new("图片不能超过 12 MB"));
+    }
+
+    let ext = std::path::Path::new(&name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif") {
+        return Err(ServerFnError::new(
+            "仅支持 jpg / png / webp / gif / avif 图片",
+        ));
+    }
+
+    let stem = std::path::Path::new(&name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let stem = if stem.is_empty() { "image".to_string() } else { stem };
+    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
+    let file_name = format!("{stamp}-{stem}.{ext}");
+
+    tokio::fs::create_dir_all(&state.cfg.upload_dir)
+        .await
+        .map_err(|e| ServerFnError::new(format!("创建上传目录失败: {e}")))?;
+    let path = state.cfg.upload_dir.join(&file_name);
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| ServerFnError::new(format!("保存图片失败: {e}")))?;
+
+    Ok(format!("uploads/{file_name}"))
+}
+
+/// 公开页只需要少量展示设置（无需登录）
+#[server(prefix = "/api")]
+pub async fn public_settings() -> ServerFnResult<std::collections::HashMap<String, String>> {
+    let state = auth()?;
+    let all = state
+        .db
+        .all_settings()
+        .map_err(|e| ServerFnError::new(format!("读取设置失败: {e}")))?;
+    let keys = ["display_name", "title", "phone", "wechat", "email", "avatar",
+                "columns", "show_videos", "show_photos", "minimal_cards"];
+    Ok(all.into_iter().filter(|(k, _)| keys.contains(&k.as_str())).collect())
+}

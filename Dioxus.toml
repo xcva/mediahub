@@ -1,0 +1,7 @@
+[application]
+name = "mediahub"
+default_platform = "web"
+
+[web]
+app_type = "fullstack"
+base_path = ""

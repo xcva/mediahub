@@ -1,0 +1,282 @@
+//! SQLite 数据层：作品、站点设置、登录失败记录。
+//! 使用 rusqlite + Mutex 包装的单连接（本项目并发量小，足够；WAL 提升读写并发）。
+use crate::models::Work;
+use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult, Row};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> SqlResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA busy_timeout=5000;
+             PRAGMA foreign_keys=ON;
+
+             CREATE TABLE IF NOT EXISTS works (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                full_title TEXT NOT NULL DEFAULT '',
+                media_type TEXT NOT NULL CHECK(media_type IN ('video','photo')),
+                category TEXT NOT NULL DEFAULT '',
+                year TEXT NOT NULL DEFAULT '',
+                duration TEXT NOT NULL DEFAULT '',
+                specs TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                image TEXT NOT NULL DEFAULT '',
+                images TEXT NOT NULL DEFAULT '',
+                s3_key TEXT NOT NULL DEFAULT '',
+                featured INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 0
+             );
+
+             CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS login_attempts (
+                ip TEXT PRIMARY KEY,
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                banned_until INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+             );",
+        )?;
+        // 兼容旧库：若尚无 full_title 列则补上（忽略"列已存在"错误）
+        let _ = conn.execute(
+            "ALTER TABLE works ADD COLUMN full_title TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        // 兼容旧库：组图路径列
+        let _ = conn.execute(
+            "ALTER TABLE works ADD COLUMN images TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        Ok(Self { conn: Arc::new(Mutex::new(conn)) })
+    }
+
+    // ---------- 作品 ----------
+    pub fn list_works(&self, featured_only: bool) -> SqlResult<Vec<Work>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if featured_only {
+            "SELECT * FROM works WHERE featured=1 ORDER BY sort_order ASC, id ASC"
+        } else {
+            "SELECT * FROM works ORDER BY sort_order ASC, id ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], Self::map_work)?;
+        rows.collect()
+    }
+
+    pub fn get_work(&self, id: i64) -> SqlResult<Option<Work>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT * FROM works WHERE id=?1", params![id], Self::map_work)
+            .optional()
+    }
+
+    pub fn create_work(&self, w: &Work) -> SqlResult<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO works(title,full_title,media_type,category,year,duration,specs,description,image,images,s3_key,featured,sort_order)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![w.title, w.full_title, w.media_type, w.category, w.year, w.duration, w.specs,
+                    w.desc, w.image, w.images, w.s3_key, w.featured as i32, w.sort_order],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_work(&self, w: &Work) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE works SET title=?2, full_title=?3, media_type=?4, category=?5, year=?6, duration=?7,
+                    specs=?8, description=?9, image=?10, images=?11, s3_key=?12, featured=?13, sort_order=?14
+             WHERE id=?1",
+            params![w.id, w.title, w.full_title, w.media_type, w.category, w.year, w.duration, w.specs,
+                    w.desc, w.image, w.images, w.s3_key, w.featured as i32, w.sort_order],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_work(&self, id: i64) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM works WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn set_work_featured(&self, id: i64, featured: bool) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE works SET featured=?2 WHERE id=?1",
+            params![id, featured as i32],
+        )?;
+        Ok(())
+    }
+
+    /// 老库升级后补齐组图字段：按示例作品标题填入对应组图，其余作品回退到单张封面。
+    pub fn backfill_group_images(&self) -> SqlResult<()> {
+        for w in self.list_works(false)? {
+            if w.images.trim().is_empty() {
+                let images = group_images(&w.title, &w.image);
+                self.update_work(&Work { images, ..w })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn map_work(row: &Row<'_>) -> SqlResult<Work> {
+        Ok(Work {
+            id: row.get("id")?,
+            title: row.get("title")?,
+            full_title: row.get::<_, String>("full_title").unwrap_or_default(),
+            media_type: row.get("media_type")?,
+            category: row.get("category")?,
+            year: row.get("year")?,
+            duration: row.get("duration")?,
+            specs: row.get("specs")?,
+            desc: row.get::<_, String>("description")?,
+            image: row.get("image")?,
+            images: row.get::<_, String>("images").unwrap_or_default(),
+            s3_key: row.get("s3_key")?,
+            featured: row.get::<_, i32>("featured")? != 0,
+            sort_order: row.get("sort_order")?,
+        })
+    }
+
+    // ---------- 设置 (KV) ----------
+    pub fn get_setting(&self, key: &str) -> SqlResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM settings WHERE key=?1", params![key], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn all_settings(&self) -> SqlResult<std::collections::HashMap<String, String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT key,value FROM settings")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect()
+    }
+
+    // ---------- 登录失败 / 封禁 ----------
+    /// 返回 (fail_count, banned_until_epoch_secs)
+    pub fn attempt_state(&self, ip: &str) -> SqlResult<(i64, i64)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT fail_count, banned_until FROM login_attempts WHERE ip=?1",
+            params![ip],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map(|o| o.unwrap_or((0, 0)))
+    }
+
+    pub fn record_failure(&self, ip: &str, fail_count: i64, banned_until: i64, now: i64) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO login_attempts(ip,fail_count,banned_until,updated_at) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(ip) DO UPDATE SET fail_count=excluded.fail_count,
+                    banned_until=excluded.banned_until, updated_at=excluded.updated_at",
+            params![ip, fail_count, banned_until, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_failures(&self, ip: &str) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE login_attempts SET fail_count=0, banned_until=0, updated_at=?2 WHERE ip=?1",
+            params![ip, chrono::Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+}
+
+/// 示例作品的组图路径（第一张为封面）
+fn group_images(title: &str, cover: &str) -> String {
+    let extra: &[&str] = match title {
+        "高原雪山晨雾" => &["assets/img/photo_mountain_2.jpg", "assets/img/photo_mountain_3.jpg"],
+        "美术馆光影" => &["assets/img/photo_arch_2.jpg"],
+        "商业棚拍静物" => &["assets/img/photo_still_2.jpg"],
+        "海岸火山岩航拍" => &["assets/img/photo_coast_2.jpg", "assets/img/photo_coast_3.jpg"],
+        _ => &[],
+    };
+    let mut list: Vec<String> = if cover.is_empty() { Vec::new() } else { vec![cover.to_string()] };
+    list.extend(extra.iter().map(|s| s.to_string()));
+    list.join("\n")
+}
+
+/// 首次启动时灌入设计稿里的 8 件作品及默认设置
+pub fn seed_if_empty(db: &Database) -> SqlResult<()> {
+    let known: Vec<String> = db.list_works(false)?.into_iter().map(|w| w.title).collect();
+    {
+    // 元组：(短标题, 完整标题, 类型, 分类, 年份, 时长, 器材, 描述, 封面, S3Key)
+    let seeds = [
+        ("形象广告《光影之间》", "品牌年度形象广告片 ·《光影之间》", "video", "商业广告", "2025.11", "02:45", "Sony FX6 · 35mm T1.5 · DaVinci Resolve", "主导前期分镜拆解与棚内光影调度，结合一镜到底移动机位展现品牌空间质感与产品工艺细节。", "assets/img/video_commercial_studio.jpg", "videos/commercial-studio.mp4"),
+        ("发布会多机位直播", "大型品牌发布会多机位直播", "video", "多机位直播", "2024.09", "04:18", "4 机位摇臂 + 稳定器 · 现场导播切换", "协同导播与灯光团队完成千人发布会全链路直播，保障复杂舞台光比下主机位与特写画面稳定输出。", "assets/img/video_live_event.jpg", "videos/summit-live.mp4"),
+        ("城市天际线航拍", "城市天际线航拍宣传短片", "video", "航拍 / 后期", "2024.05", "01:52", "DJI Inspire 3 · ProRes RAW · Premiere Pro", "黄金时段沿江城市群多维度穿越运镜，搭配精准节奏剪辑与色彩统一。", "assets/img/video_aerial_city.jpg", "videos/skyline-drone.mp4"),
+        ("山野茶谷真人秀", "山野茶谷真人秀外景纪实", "video", "真人秀摄制", "2023.10", "03:10", "Canon C70 · 24-70mm f/2.8", "深入山地茶园开展外景真人秀跟拍，自然光下快速抓拍人物互动情绪与晨雾空镜。", "assets/img/video_documentary_set.jpg", "videos/studio-doc.mp4"),
+        ("高原雪山晨雾", "高原雪山晨雾与云海", "photo", "自然风光", "2025.06", "", "Sony A7R V · 24-70mm GM II", "日照金山与云海翻涌瞬间，保留冷暖空气交锋的细腻层次。", "assets/img/photo_mountain_sunrise.jpg", "photos/chuanxi-mist.jpg"),
+        ("美术馆光影", "美术馆几何光影", "photo", "建筑空间", "2024.11", "", "Canon EOS R5 · 16-35mm f/2.8", "午后斜射自然光勾勒清水混凝土与木质结构的几何纵深感。", "assets/img/photo_architecture_light.jpg", "photos/arch-shadow.jpg"),
+        ("商业棚拍静物", "商业棚拍器皿静物", "photo", "商业棚拍", "2025.02", "", "Canon EOS R5 · 90mm Macro", "定向硬光与石材台面营造克制的东方器物美感。", "assets/img/photo_studio_product.jpg", "photos/still-life.jpg"),
+        ("海岸火山岩航拍", "海岸火山岩航拍俯瞰", "photo", "航拍平面", "2024.03", "", "DJI Mavic 3 Pro · 24mm Hasselblad", "垂直俯拍海浪拍打黑色火山岩岸线的纹理韵律。", "assets/img/photo_coastal_drone.jpg", "photos/coast-drone.jpg"),
+        ("夜景延时摄影", "城市夜景延时摄影", "video", "延时摄影", "2024.07", "02:10", "Sony A7S III · 延时序列", "夜色下车流与天际线的长时间序列记录。", "assets/img/photo_night_street.jpg", "videos/night-timelapse.mp4"),
+        ("品牌短片花絮", "品牌短片拍摄花絮", "video", "幕后花絮", "2023.08", "01:36", "Canon C70 · 现场收音", "拍摄现场灯光调度与机位走位记录。", "assets/img/video_documentary_set.jpg", "videos/bts-reel.mp4"),
+        ("城市夜色街拍", "城市夜色街头纪实", "photo", "街头纪实", "2025.01", "", "Leica Q3 · 28mm", "霓虹与雨夜街头的瞬间抓拍。", "assets/img/photo_night_street.jpg", "photos/night-street.jpg"),
+        ("荒漠沙丘纹理", "荒漠沙丘光影纹理", "photo", "自然风光", "2024.04", "", "Sony A7R V · 100-400mm", "风吹沙丘形成的几何纹理。", "assets/img/photo_desert_dunes.jpg", "photos/desert-dunes.jpg"),
+    ];
+    for (i, s) in seeds.iter().enumerate() {
+        if known.iter().any(|t| t.as_str() == s.0) {
+            continue;
+        }
+        db.create_work(&Work {
+            id: 0, title: s.0.into(), full_title: s.1.into(), media_type: s.2.into(), category: s.3.into(),
+            year: s.4.into(), duration: s.5.into(), specs: s.6.into(), desc: s.7.into(),
+            image: s.8.into(), images: group_images(s.0, s.8),
+            s3_key: s.9.into(), featured: true, sort_order: i as i32,
+        })?;
+    }
+    }
+    db.backfill_group_images()?;
+    let defaults = [
+        ("display_name", "YourName"),
+        ("title", "摄影 / 摄像师"),
+        ("phone", "13800000000"),
+        ("wechat", "your_wechat_id"),
+        ("email", "your@email.com"),
+        ("columns", "4"),
+        ("show_videos", "1"),
+        ("show_photos", "1"),
+        ("minimal_cards", "1"),
+        ("s3_enabled", "0"),
+        ("s3_endpoint", "https://s3.ap-east-1.amazonaws.com"),
+        ("s3_bucket", "your-bucket-name"),
+        ("s3_access_key", "AKIAIOSFODNN7EXAMPLE"),
+        ("s3_secret_key", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        ("s3_cdn_domain", "https://cdn.example.com"),
+        ("s3_photo_prefix", "photos/"),
+        ("s3_video_prefix", "videos/"),
+    ];
+    for (k, v) in defaults {
+        if db.get_setting(k)?.is_none() {
+            db.set_setting(k, v)?;
+        }
+    }
+    Ok(())
+}

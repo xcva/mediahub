@@ -1,0 +1,122 @@
+# 遗留差距清单（UI 像素级 + 功能）
+
+审计日期：2026-12-13
+对照基准：公开作品集页与后台设置页两份高保真设计稿（公开页约 465 行、后台页约 859 行；审计完成后设计稿已从源码中移除）。
+审计方式：逐行核对设计稿 DOM/CSS/JS 与 `src/pages/*.rs`、`src/components.rs`、`assets/app.css`、`src/db.rs` 的实现。
+
+> 说明：设计稿本身是静态高保真原型（Tailwind CDN + 少量原生 JS），其 JS 里引用了 3 个 DOM 中并不存在的元素（`.portfolio-tab`、`#copy-email-btn`、`#open-showreel-btn`），属于原型残留死代码，不计入差距。下表中「像素级」指视觉呈现不一致，「功能」指交互行为缺失，「数据」指内容字段缺失。
+
+---
+
+## 修复进度（2026-12-13 更新）
+
+| 项 | 状态 | 落地说明 |
+| --- | --- | --- |
+| A1 | 已修复 | `assets/fonts/*.woff2` 本地子集 + `assets/fonts.css`，由 `scripts/prepare-assets.py` 按 `BASE_PATH` 重写路径并注入 `index.html`。渲染效果待浏览器验证（D2）。 |
+| A2 | 保持现状 | 继续用内联 SVG，零外链、离线可用；属于记录备查的刻意偏离，非缺陷。 |
+| A3 | 已修复 | `Work` 增加 `full_title`，SQLite 含旧库迁移，8 条种子数据补齐完整标题，弹窗改用完整标题，后台新建作品同步写入。 |
+| A4 | 已修复 | `showcase.rs` 注册全局 `keydown` 监听，ESC 触发 `[data-modal-close]`；关闭按钮带该属性。 |
+| A5 | 已修复 | `AddWorkModal` 增加 `accept="image/*,video/*"` 文件选择器，切换类型 / 选文件后自动填 S3 Key。按原型约定不做真实上传。 |
+| A6 | 已修复 | 存储面板补「测试连接」按钮与「连接正常 · Bucket 可读写」反馈（与原型一致的前端反馈，不做真实 S3 探测）。 |
+| B1 | 已修复 | 4 处提示加 `mh-flash`，用 2 秒 CSS 淡出动画实现自动隐藏（视觉等价于原型的 `setTimeout`，信号本身不复位）。 |
+| B2 | 已修复 | 后台 header 补 `lg:hidden` 的「预览作品集」链接，使用 `Icon::Visibility`，`href` 跟随 `BASE_PATH`。 |
+| B3 | 不修复 | 原型自身双标题设定，单一数据源是产品化取舍，见下文判断。 |
+| B4 | 不修复 | 与设计稿行为一致，见下文判断。 |
+| D1 | 未验证 | 本地无 Docker，需在有 Docker 的机器上执行 `docker compose build`。构建链路的等价本地命令已全部通过。 |
+| D2 | 已验证 | 真实 Chromium 完成根路径与 `/portfolio/` 两套 E2E：首页 hydration、弹窗打开/ESC 关闭、登录跳转、后台面板、S3 测试提示淡出、移动端预览入口、静态资源/字体/WASM/API 全部 200。 |
+
+---
+
+## A. 高优先级（影响视觉一致性或可感知功能）
+
+### A1. 字体未本地化 —— 像素级（高）
+- **设计稿**：`<link>` 引入 Google Fonts 的 Noto Sans SC（标题/正文）、IBM Plex Mono（标签）、Plus Jakarta Sans（display），以及 Material Symbols Outlined 图标字体。
+- **现状**：`assets/app.css` 里只有 `font-family` 声明，没有任何字体文件；容器离线运行时浏览器回退到系统 sans-serif，字形、字重、字距与设计稿明显不同（尤其中文标题和等宽标签）。
+- **影响**：整站文字观感与设计稿不一致，这是最普遍的像素级偏差。
+- **建议**：下载 4 个字体的 woff2 子集到 `assets/fonts/`，在 `app.css` 用 `@font-face` 引用，并随 `prepare-assets.py` 一起打包。
+
+### A2. Material Symbols 图标用内联 SVG 替代 —— 像素级（中）
+- **设计稿**：所有图标是 `material-symbols-outlined` 字体字形（play_arrow / close / photo_library / badge / tune / cloud_upload / arrow_back / add / sync 等）。
+- **现状**：`src/components.rs` 用自绘 SVG path 替代，图标语义正确但形状/笔画粗细与 Material Symbols 不完全一致。
+- **影响**：图标细节差异，非阻塞。
+- **建议**：若 A1 引入 Material Symbols 字体，可改回 `<span class="material-symbols-outlined">`；否则保留 SVG（当前方案零外链，更利于离线）。
+
+### A3. 弹窗标题使用短标题，缺少完整标题字段 —— 数据/像素级（高）
+- **设计稿**：作品卡片 `h3` 显示短标题（如「形象广告《光影之间》」），点击弹窗 `#modal-title` 显示 `data-title` 完整标题（如「品牌年度形象广告片 ·《光影之间》」）。这是两个独立字段。
+- **现状**：`src/db.rs` 的 `Work` 只有 `title`，种子数据填的是短标题；`showcase.rs` 卡片和弹窗都用同一个短标题。
+- **影响**：弹窗标题与设计稿不符，信息量减少。
+- **建议**：`Work` 增加 `full_title` 字段，种子数据补入 8 条完整标题，弹窗用它。
+
+### A4. 弹窗不支持 ESC 关闭 —— 功能（中）
+- **设计稿**：`document.addEventListener('keydown', ...)`，`e.key === 'Escape'` 且弹窗打开时关闭。
+- **现状**：`showcase.rs` 的弹窗只支持点关闭按钮和点遮罩关闭，没有键盘事件。
+- **影响**：键盘可访问性缺失。
+- **建议**：加 `onkeydown` 全局监听或 `use_document_event`。
+
+### A5. 后台「上传媒体文件至 S3」文件选择器缺失 —— 功能（中）
+- **设计稿**：添加作品弹窗有 `<input id="new-work-file" type="file" accept="image/*,video/*">`，且 JS 的 `syncDefaultS3Key()` 会在切换类型/选文件后自动把 S3 Key 填成 `prefix + 文件名`。
+- **现状**：`admin.rs` 的 `AddWorkModal` 用「封面图路径」文本框替代了文件选择器，也没有 S3 Key 自动联动。
+- **影响**：无法在表单里选本地文件，S3 Key 需手填。注意：设计稿本身也没有真正上传（纯前端原型），所以这里只要求 UI 与联动行为对齐，不做真实 S3 上传。
+- **建议**：加回 file input（前端交互即可，不必实现上传），并实现类型/文件变化时自动填 S3 Key。
+
+### A6. 后台「测试连接」S3 按钮缺失 —— 功能（中）
+- **设计稿**：存储配置面板有 `#test-s3-btn`（带 sync 图标）和 `#s3-test-status`（「连接正常 · Bucket 可读写」）。
+- **现状**：`StoragePanel` 只有保存配置，没有测试连接按钮和状态提示。
+- **影响**：后台少一个明确的可交互功能点。
+- **建议**：补按钮；由于没有真实 S3 连接，可做成「配置已校验」的前端反馈（与原型的假连接行为一致）。
+
+---
+
+## B. 中优先级（细节行为）
+
+### B1. 保存提示不会自动消失 —— 功能（低）
+- **设计稿**：3 处保存/测试提示用 `setTimeout(..., 2000)` 在 2 秒后隐藏。
+- **现状**：`admin.rs` 里 `saved` 信号一旦置 true 就永久显示「已保存…」。
+- **建议**：保存后用定时器 2 秒后复位 `saved`。
+
+### B2. 后台顶栏移动端「预览作品集」入口缺失 —— 像素级（低）
+- **设计稿**：顶栏有 `lg:hidden` 的「预览作品集」链接（visibility 图标），移动端显示；侧栏底部还有桌面端「返回作品集」。
+- **现状**：只实现了侧栏底部的桌面端「返回作品集」，没有顶栏的移动端入口。
+- **建议**：在 header 加 `lg:hidden` 的链接。
+
+### B3. 作品表格标题体系与设计稿后台不一致 —— 数据（低）
+- **设计稿**：后台表格 8 条标题是「新锐消费品牌宣传片 / 数字峰会年度现场 / 长三角城市天际线 / 独立设计工作室 / 川西晨雾与雪山 / 混凝土光影几何 / 极简器物静物 / 东海岸礁石航拍」；公开页卡片是另一套短标题。原型里两套并存、互不同步。
+- **现状**：我的种子数据统一用公开页短标题，后台表格也显示它。
+- **判断**：这是原型自身的双标题设定，我采用单一数据源是合理的产品化取舍，**不视为缺陷**，仅记录以供确认。若需要 1:1，可给 `Work` 加 `admin_title` 字段。
+
+### B4. 弹窗视频「播放/暂停」仅切换图标 —— 功能（低）
+- **设计稿**：JS 只在 `pause`/`play_arrow` 图标间切换，进度条是静态 `w-1/3`，没有真实 `<video>` 源。
+- **现状**：同样只切换图标，进度条静态。
+- **判断**：与设计稿行为一致，不算缺失。若要超出原型，可接真实视频源。
+
+---
+
+## C. 已刻意偏离原型的设计决策（非缺陷，记录备查）
+
+- **登录页**：设计稿无登录页，为防爆破需求新增，视觉沿用同一套色板。
+- **数据持久化**：原型纯前端内存操作（刷新即丢失），实现改为 SQLite 真持久化。
+- **图标方案**：SVG 替代图标字体（见 A2）。
+- **图片素材**：原图床链接失效（返回 Google 登录页），替换为 picsum 摄影占位图。
+- **操作二次确认**：删除作品加了「确认删除」步骤，原型是直接移除。
+- **S3 配置**：仅存储与展示，未实现真实 S3 连接/直传（原型亦无真实后端）。
+
+---
+
+## D. 构建/部署验证
+
+- **D1**：本地环境无 Docker（`docker` 命令不存在），`Dockerfile` 的多阶段构建（含 `cargo install dioxus-cli`）未按真实容器流程验证。已验证的是等价的本地命令链：dx build（web/release）→ cargo build（server/release）→ prepare-assets.py → 二进制运行与 HTTP 冒烟测试。
+- **D2**：已用真实 Chromium 完成根路径与二级路径两套端到端验证（详见上方状态表）。验证过程中发现并修复了 3 个二级路径专属问题：
+  1. `scripts/prepare-assets.py` 只重写了 `index.html` 的 `/./` 资源路径，没有重写 JS 中的 `module_or_path:"/./assets/...wasm"`，导致 WASM 从站点根路径 404。现已递归重写所有 `.js`。
+  2. Dioxus 0.7 在 release 构建时把 `DIOXUS_ASSET_ROOT` 编译进二进制；原先仅靠运行时 `BASE_PATH` 注入对 release 无效，造成 SSR 图片/链接、server function、Router 前缀全部跑在根路径。现改为构建期注入（`Dockerfile` 的 `ARG BASE_PATH`），并且根路径部署必须让该变量**未设置**而非空串（空串会被当成 `"/"` 前缀导致路由 404）。
+  3. Dioxus 0.7 的 `LaunchBuilder` 在有 base_path 时会二次调用 `set_server_url`，先产生相对 URL 解析失败、后产生 `OnceLock` 重复设置 panic。客户端改为直接调用 `dioxus::web::launch::launch_cfg` 并自行设置带二级路径的 server URL（占位 origin，wasm fetch 只用 path）。
+
+---
+
+## E. 验证已通过的部分（对照基准）
+
+- 公开页：8 张作品卡片、2 个区块标题/计数、页头导航、页脚联系方式、详情弹窗（图片 + 视频条 + 参数/年份/描述）—— 结构与数据正确。
+- 后台：侧栏 4 个面板导航与标题联动、作品表格 6 列、精选开关、删除、类型筛选、作品数量 chip、基础信息/展示设置/S3 配置三个表单及保存 —— 结构与持久化正确。
+- 登录：账号密码校验、签名 Cookie、会话探测、退出。
+- 防爆破：3 次失败触发 60 秒封禁并递增，成功登录清零，模糊错误提示。
+- 子路径：`/portfolio/`、静态资源、`/portfolio/api/*` 全部可用，`/portfolio` 307 跳转。
+- 编译：server 与 wasm 两端 check/debug/release 全通过。

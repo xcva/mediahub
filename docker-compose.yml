@@ -1,0 +1,46 @@
+# MediaHub 单容器部署（host 网络）
+# 不需要 .env：只改下面「配置区」，然后 docker compose up -d --build
+# 注意：host 网络在 Linux 上为原生支持；macOS/Windows Docker Desktop 有限制。
+
+# ===== 配置区 =====
+x-config:
+  # 根路径留空；子路径填 /portfolio（改这里后必须重新 build）
+  base_path: &base_path ""
+  admin_user: &admin_user "admin"
+  # 生产环境务必修改下面两项
+  admin_password: &admin_password "ChangeMe123!"
+  session_secret: &session_secret "dev-only-change-this-secret-in-production"
+  # HTTPS 反代时改成 "1"
+  cookie_secure: &cookie_secure "0"
+  # host 网络下服务直接监听的地址；默认只给本机 nginx 反代
+  # 如需外部直接访问，改成 "0.0.0.0:8789"
+  listen_addr: &listen_addr "127.0.0.1:8789"
+  # 本地数据目录：冒号左侧改成你的本地路径，右侧固定 /app/data
+  data_mount: &data_mount "./data:/app/data"
+# =================
+
+services:
+  mediahub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_PATH: *base_path
+    image: mediahub:latest
+    container_name: mediahub
+    restart: unless-stopped
+    # host 网络：容器直接监听宿主机端口，不再需要 ports 映射
+    network_mode: host
+    environment:
+      BASE_PATH: *base_path
+      ADDR: *listen_addr
+      DB_PATH: "/app/data/mediahub.db"
+      UPLOAD_DIR: "/app/data/uploads"
+      ADMIN_USER: *admin_user
+      ADMIN_PASSWORD: *admin_password
+      SESSION_SECRET: *session_secret
+      TRUST_PROXY: "1"
+      COOKIE_SECURE: *cookie_secure
+      SESSION_HOURS: "72"
+    volumes:
+      - *data_mount

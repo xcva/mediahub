@@ -1,0 +1,256 @@
+# MediaHub — 摄影作品集 + 后台管理系统
+
+基于 **Rust + Dioxus 0.7（fullstack / SSR + WASM）** 的单容器 Web 应用。包含公开作品集页、登录页和受保护的管理后台，后台数据（作品、名片、展示设置、S3 配置）全部落 SQLite，修改后公开页实时生效。
+
+- ✅ 单个 Rust 服务同时提供页面、静态资源与 API（无独立前端容器）
+- ✅ 后台防爆破：按 IP 计数，登录失败 3 次起递增封禁
+- ✅ 二级路径部署：通过 `BASE_PATH` 挂载到 `/portfolio/` 这类子目录
+- ✅ 会话用 HMAC-SHA256 签名 Cookie（HttpOnly / SameSite / 可选 Secure）
+- ✅ 图片、CSS 全部本地化，不依赖任何 CDN，可离线运行
+- ✅ 后台可上传本地头像与照片分组，文件写入数据卷持久化
+- ✅ docker-compose 一键构建运行，数据卷持久化
+
+---
+
+## 1. 目录结构
+
+```
+mediahub/
+├── src/
+│   ├── main.rs           # 服务入口：axum router、子路径 nest、状态初始化
+│   ├── api.rs            # 全部 server functions（登录/鉴权/CRUD/设置）
+│   ├── auth.rs           # argon2 密码校验、签名会话、IP 防爆破策略
+│   ├── db.rs             # SQLite 数据层与初始化种子数据
+│   ├── config.rs         # 环境变量配置
+│   ├── models.rs         # 前后端共享数据模型
+│   ├── components.rs     # 内联 SVG 图标等公共组件
+│   └── pages/            # showcase / login / admin 三个页面组件
+├── assets/               # Tailwind 源、编译后的 app.css、图片
+├── scripts/prepare-assets.py  # 构建后静态资源处理（子路径重写）
+├── Dockerfile            # 多阶段构建
+├── docker-compose.yml
+└── .env.example
+```
+
+## 2. 快速开始（Docker）
+
+### 2.1 准备配置
+
+配置集中在 `docker-compose.yml` 顶部的「配置区」，不需要 `.env`：
+
+```yaml
+x-config:
+  base_path: &base_path ""
+  admin_user: &admin_user "admin"
+  admin_password: &admin_password "ChangeMe123!"
+  session_secret: &session_secret "dev-only-change-this-secret-in-production"
+  cookie_secure: &cookie_secure "0"
+  listen_addr: &listen_addr "127.0.0.1:8789"
+  data_mount: &data_mount "./data:/app/data"
+```
+
+按需修改管理员密码、会话密钥（建议 `openssl rand -hex 32` 生成）、`cookie_secure`、监听地址和本地数据目录。
+
+compose 使用 **host 网络**：容器直接监听宿主机的 `8789`，不再使用 `ports` 端口映射。Linux 原生支持；macOS / Windows 的 Docker Desktop 对 host 网络支持有限，本地开发建议直接用 `cargo run`。
+
+### 2.2 根路径部署
+
+保持 `base_path: &base_path ""`，然后：
+
+```bash
+docker compose up -d --build
+docker compose logs -f mediahub
+```
+
+访问 `http://服务器IP:8789/`，后台入口 `/admin`，首次用配置区设置的管理员账号密码登录。
+
+### 2.3 子路径部署（二级路径）
+
+例如希望整站挂在 `https://example.com/portfolio/` 下：
+
+```yaml
+# docker-compose.yml 顶部配置区
+base_path: &base_path "/portfolio"
+cookie_secure: &cookie_secure "1"   # HTTPS 场景建议开启
+```
+
+然后重新构建并启动（**BASE_PATH 同时作用于构建和运行，修改后必须重新 build**）：
+
+```bash
+docker compose up -d --build
+```
+
+访问路径：
+
+| 页面 | URL |
+| --- | --- |
+| 作品集首页 | `https://example.com/portfolio/` |
+| 登录页 | `https://example.com/portfolio/login` |
+| 管理后台 | `https://example.com/portfolio/admin` |
+| 登录 API | `https://example.com/portfolio/api/login...` |
+
+静态资源、WASM、API、Cookie Path 均自动带 `/portfolio` 前缀。`/portfolio`（无尾斜杠）会 307 跳转到 `/portfolio/`。
+
+> 注意：`BASE_PATH` 不需要以 `/` 结尾。应用内部会自动规范化。配置区通过 YAML 锚点让构建参数与运行环境变量使用同一个值，改顶部一处即可。
+>
+> **重要**：Dioxus 0.7 在 release 构建时就把 `DIOXUS_ASSET_ROOT` 编译进 wasm 和服务端二进制（路由前缀、server function 请求路径、静态资源路径、图片 URL 全部依赖它）。因此 `BASE_PATH` 是**构建期配置**，不是纯运行时配置：换二级路径必须重新构建镜像（Dockerfile 已通过 `ARG BASE_PATH` 自动处理），不能只改 `.env` 后 `docker compose restart`。
+
+## 3. nginx 反向代理配置
+
+服务通过 host 网络直接监听宿主机 `127.0.0.1:8789`，由宿主机 nginx 反代。如需外部直接访问，把配置区 `listen_addr` 改成 `0.0.0.0:8789`。**不要**在 nginx 里剥离子路径前缀——应用本身已完整支持子路径。
+
+### 3.1 根路径反代
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name example.com;
+
+    ssl_certificate     /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8789;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        # 关键：防爆破依赖 X-Forwarded-For 获取真实 IP
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+    }
+}
+```
+
+### 3.2 子路径反代（`BASE_PATH=/portfolio`）
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name example.com;
+
+    # 归一化：/portfolio -> /portfolio/
+    location = /portfolio {
+        return 301 /portfolio/;
+    }
+
+    location /portfolio/ {
+        # 注意 proxy_pass 结尾不带斜杠，保留完整路径给应用
+        proxy_pass http://127.0.0.1:8789;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+    }
+}
+```
+
+配套 `.env`：`BASE_PATH=/portfolio`、`COOKIE_SECURE=1`。
+
+> 如果集群里有多层反代，请只信任你的第一层 nginx 设置的 `X-Forwarded-For`；本应用取最左侧 IP。非反代场景可设 `TRUST_PROXY=0`，改用 TCP 连接的来源 IP。
+
+## 4. 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `BASE_PATH` | 空 | 站点二级路径，如 `/portfolio`；空为根路径。**构建与运行需一致** |
+| `ADDR` | `0.0.0.0:8789` | 服务监听地址 |
+| `DB_PATH` | `/app/data/mediahub.db` | SQLite 数据库路径（位于 bind mount 数据目录内） |
+| `UPLOAD_DIR` | 数据库同级 `uploads/` | 本地上传图片目录；默认落在 bind mount 数据目录内 |
+| `ADMIN_USER` | `admin` | 管理员账号 |
+| `ADMIN_PASSWORD` | `ChangeMe123!` | 管理员密码，首次启动写入（argon2 哈希后存入进程） |
+| `SESSION_SECRET` | 开发默认值 | 会话签名密钥，**生产必须改成随机值** |
+| `TRUST_PROXY` | `1` | 是否信任 `X-Forwarded-For`（前置 nginx 时为 1） |
+| `COOKIE_SECURE` | `0` | HTTPS 场景设 1，Cookie 增加 `Secure` |
+| `SESSION_HOURS` | `72` | 会话有效期（小时） |
+
+## 5. 防爆破规则
+
+按需求实现为「仅 IP 计数 + 递增封禁」：
+
+| 同一 IP 累计失败次数 | 结果 |
+| --- | --- |
+| 1 ~ 2 次 | 返回模糊提示「账号或密码错误」，不区分用户名是否存在 |
+| 第 3 次 | 封禁 **1 分钟** |
+| 第 4 次 | 封禁 **5 分钟** |
+| 第 5 次 | 封禁 **15 分钟** |
+| 第 6 次 | 封禁 **1 小时** |
+| 第 7 次及以后 | 封禁 **24 小时**（封顶） |
+
+补充行为：
+
+- 封禁期内直接拒绝请求，不再校验密码（避免计时侧信道泄露密码正确性）。
+- 该 IP 成功登录一次后，失败计数与封禁状态清零。
+- 计数维度是 IP（不区分账号），符合你选择「仅 IP」策略；如果使用公司/NAT 网络，多人共享出口 IP 可能互相影响，可按需改为 IP+账号维度。
+- 失败记录存 SQLite 表 `login_attempts`，重启容器不会清零（除非删除本地 bind mount 数据目录）。
+
+密码使用 **argon2id** 哈希；登录失败统一返回模糊错误信息，避免枚举账号。
+
+## 6. 数据持久化
+
+默认使用 bind mount：宿主机 `./data` 挂载到容器 `/app/data`。
+
+- 数据库：`./data/mediahub.db`（容器内 `/app/data/mediahub.db`）
+- 上传图片：`./data/uploads/`（容器内 `/app/data/uploads/`）
+
+`./data` 路径可在配置区的 `data_mount` 改成绝对路径或你的自定义目录。容器停止/删除不会丢失数据；只有手动删除宿主机目录才会清除。
+
+```bash
+docker compose down          # 数据保留在 ./data
+```
+
+本地上传只接受 `jpg / png / webp / gif / avif`，单张上限 12 MB；上传后返回 `uploads/xxx.jpg` 形式路径，公开页会自动带上 `BASE_PATH` 前缀。
+
+表结构：
+
+- `works`：作品（标题、类型、分类、年份、时长、器材参数、描述、封面、多图分组、S3 key、是否首页展示、排序）
+- `settings`：站点设置（名片、展示开关、S3 配置，KV 存储）
+- `login_attempts`：IP 失败计数与封禁截止时间
+
+首次启动自动灌入设计稿中的 8 件示例作品与默认设置。
+
+## 7. 本地开发（不使用 Docker）
+
+```bash
+# 依赖：Rust 1.88+、wasm32-unknown-unknown target、dx 0.7.10、Node.js（仅构建 Tailwind）
+rustup target add wasm32-unknown-unknown
+cargo install dioxus-cli --version 0.7.10 --locked
+npm install
+npx tailwindcss -c tailwind.config.js -i assets/tailwind.css -o assets/app.css --minify
+
+# 构建前端（根路径部署直接构建；子路径部署用 env DIOXUS_ASSET_ROOT=/portfolio）
+# 注意：根路径时必须「不设置」该变量，设为空串会被 Dioxus 当成 "/" 前缀导致路由 404。
+dx build --platform web --no-default-features --features web
+
+# 准备静态资源（按 BASE_PATH 生成 runtime/public）
+BASE_PATH="" python3 scripts/prepare-assets.py target/dx/mediahub/debug/web/public runtime/public
+
+# 启动服务
+DIOXUS_PUBLIC_PATH=$PWD/runtime/public \
+DB_PATH=$PWD/data/mediahub.db \
+SESSION_SECRET=local-dev-secret \
+ADDR=127.0.0.1:8789 \
+cargo run --features server
+```
+
+浏览器打开 `http://127.0.0.1:8789/`。修改前端代码后重新执行 `dx build` 与 prepare 脚本；仅修改 server 代码时 `cargo run` 会自动重编译。
+
+本地做二级路径开发时，构建前端与启动服务都要带同一个前缀：
+
+```bash
+DIOXUS_ASSET_ROOT=/portfolio dx build --platform web --no-default-features --features web
+BASE_PATH=/portfolio python3 scripts/prepare-assets.py target/dx/mediahub/debug/web/public runtime/public
+DIOXUS_PUBLIC_PATH=$PWD/runtime/public BASE_PATH=/portfolio DB_PATH=$PWD/data/mediahub.db cargo run --features server
+```
+
+## 8. 安全建议（生产）
+
+1. 修改 `ADMIN_PASSWORD` 与 `SESSION_SECRET`（`openssl rand -hex 32`）。
+2. 全程 HTTPS，设置 `COOKIE_SECURE=1`。
+3. 容器只绑定回环端口，由 nginx 承担 TLS 与公网入口。
+4. 定期备份宿主机 bind mount 数据目录（默认 `./data`）。
+5. S3 Access Key / Secret 存于后台设置表，若需更高安全级别可改为只写掩码 + 环境变量注入。
+
+## 9. 图片资源
+
+页面图片均为本地资源，存放在 `assets/img/`。生产环境可替换为你自己的作品图片：把文件放入 `assets/img/`，并在后台作品管理中更新封面与照片分组路径。头像可在后台「基础信息」里直接上传。

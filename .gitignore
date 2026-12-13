@@ -1,0 +1,10 @@
+/target/
+/node_modules/
+/runtime/
+/dist/
+/data/*.db
+/data/*.db-*
+.env
+.DS_Store
+package-lock.json
+.workbuddy-ai/

@@ -1,0 +1,39 @@
+# MediaHub 服务器部署（云端构建版：只拉镜像，不编译）
+# 用法见 CLOUD-BUILD.md。服务器无需 Docker 之外的任何编译工具。
+
+# ===== 配置区（改这里即可，无需 .env）=====
+x-config:
+  # 必须与云端构建时的 BASE_PATH 完全一致：根路径留空，子路径填 /portfolio
+  base_path: &base_path ""
+  admin_user: &admin_user "admin"
+  admin_password: &admin_password "ChangeMe123!"
+  session_secret: &session_secret "dev-only-change-this-secret-in-production"
+  # HTTPS 反代时改成 "1"
+  cookie_secure: &cookie_secure "0"
+  # host 网络下服务直接监听的地址；默认只给本机 nginx 反代
+  listen_addr: &listen_addr "127.0.0.1:8789"
+  # 本地数据目录：冒号左侧改成你的本地路径，右侧固定 /app/data
+  data_mount: &data_mount "./data:/app/data"
+# ================================================
+
+services:
+  mediahub:
+    # 改成你自己的镜像地址：ghcr.io/<GitHub用户名>/<仓库名>:latest
+    image: ghcr.io/YOUR_USERNAME/YOUR_REPO:latest
+    container_name: mediahub
+    restart: unless-stopped
+    # host 网络：容器直接监听宿主机端口，无需 ports 映射
+    network_mode: host
+    environment:
+      BASE_PATH: *base_path
+      ADDR: *listen_addr
+      DB_PATH: "/app/data/mediahub.db"
+      UPLOAD_DIR: "/app/data/uploads"
+      ADMIN_USER: *admin_user
+      ADMIN_PASSWORD: *admin_password
+      SESSION_SECRET: *session_secret
+      TRUST_PROXY: "1"
+      COOKIE_SECURE: *cookie_secure
+      SESSION_HOURS: "72"
+    volumes:
+      - *data_mount
