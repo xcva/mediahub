@@ -1,19 +1,25 @@
 # ============================================================
-# MediaHub — Dioxus fullstack 单容器镜像
+# MediaHub — Dioxus fullstack 单容器镜像（Alpine）
 # 多阶段构建：builder 编译 wasm + server，runtime 只保留二进制与静态资源
 # ============================================================
 
 # ---------- Stage 1: 构建环境 ----------
-FROM rust:1.98-bookworm AS builder
+FROM rust:1.98-alpine AS builder
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    CARGO_HOME=/usr/local/cargo \
+ENV CARGO_HOME=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup
 
-# 基础工具（wasm-bindgen / 压缩资源所需）
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        pkg-config libssl-dev ca-certificates python3 \
-    && rm -rf /var/lib/apt/lists/*
+# Alpine 基础工具：
+#  - build-base：gcc/g++/make/musl-dev，用于编译 rusqlite 的 SQLite C 源码
+#    及 Dioxus CLI 在 musl 下 vendored 编译的 libgit2/mozjpeg 等
+#  - pkgconf / perl：部分 crate 构建脚本所需
+#  - python3：prepare-assets.py 后处理静态资源
+#  - ca-certificates / git：下载 wasm-bindgen、esbuild 及拉取依赖
+# 注：项目与 Dioxus CLI 均使用 rustls，无需系统 openssl/libssl
+RUN apk add --no-cache \
+        build-base pkgconf perl \
+        python3 ca-certificates git \
+    && rm -rf /var/cache/apk/*
 
 # wasm 目标 + Dioxus CLI
 RUN rustup target add wasm32-unknown-unknown \
@@ -46,16 +52,15 @@ RUN BASE_PATH="${BASE_PATH}" python3 scripts/prepare-assets.py \
         target/dx/mediahub/release/web/public /build/runtime-assets
 
 # ---------- Stage 2: 运行镜像 ----------
-FROM debian:bookworm-slim AS runtime
+FROM alpine:3.22 AS runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/* \
+# 项目使用 rustls，无需系统 libssl；ca-certificates 供 HTTPS 出站（可选）
+RUN apk add --no-cache ca-certificates \
     && mkdir -p /app/data
 
 WORKDIR /app
 
-# server 二进制
+# server 二进制（musl 静态链接，Alpine 直接可运行）
 COPY --from=builder /build/target/release/mediahub /app/mediahub
 # 静态资源（含 wasm/js/css/img）
 COPY --from=builder /build/runtime-assets /app/public
