@@ -22,6 +22,38 @@ use std::sync::Arc;
 
 #[component]
 fn App() -> Element {
+    // 子路径部署：wasm 端用带运行时 prefix 的 fullstack history 覆盖默认值，
+    // 让 router 匹配前剥掉 /portfolio，避免子路径下 404。
+    //
+    // 关键点：SSR 端必须在同一位置调用同一个 use_hook，并且两端都要
+    // provide_fullstack_history_context —— 它同时决定 hook 槽位和 hydration
+    // 序列化 entry 的顺序。少一个会导致 use_effect 不执行或 server future
+    // 永不 resolve，表现就是 admin 卡在「正在验证登录状态」。
+    use_hook(|| {
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        {
+            let base = crate::pages::showcase::runtime_base_path();
+            let base = base.trim_matches('/').to_string();
+            if !base.is_empty() {
+                let history = dioxus::web::WebHistory::new(Some(base), true);
+                dioxus::fullstack::history::provide_fullstack_history_context(history);
+            }
+        }
+        // 服务端必须按同样顺序创建序列化 entry，否则客户端多出的 entry 会让
+        // hydration 数据整体错位：use_server_future 永不 resolve，use_effect 不执行。
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        {
+            let base = crate::pages::showcase::runtime_base_path();
+            let base = base.trim_matches('/').to_string();
+            if !base.is_empty() {
+                let current = dioxus::history::history().current_route();
+                let history = dioxus::history::MemoryHistory::with_initial_path(&current)
+                    .with_prefix(format!("/{base}"));
+                dioxus::fullstack::history::provide_fullstack_history_context(history);
+            }
+        }
+    });
+
     rsx! {
         Router::<Route> { }
     }
@@ -33,8 +65,8 @@ async fn main() {
     // ---- 配置 ----
     let cfg = Arc::new(Config::from_env());
 
-    // debug 构建下 Dioxus 的 base_path() 在运行时读 DIOXUS_ASSET_ROOT；
-    // release 构建下该值在编译期固化（构建镜像时必须传入，见 Dockerfile 的 ARG BASE_PATH）。
+    // dioxus-server 的 SSR 用 base_path() 剥离路由前缀并序列化初始路由；
+    // 这里在启动时按运行时配置设置，无需在镜像构建期固定路径。
     if !cfg.base_path.is_empty() {
         std::env::set_var("DIOXUS_ASSET_ROOT", &cfg.base_path);
     }
@@ -107,13 +139,11 @@ fn tracing_subscriber_init() {
 fn main() {
     #[cfg(all(target_arch = "wasm32", feature = "web"))]
     {
-        // Dioxus 0.7 的 LaunchBuilder 在有 base_path 时会执行
-        // set_server_url(format!("{}/{}", get_server_url(), base_path))：
-        // get_server_url() 默认为空，结果是没有 scheme 的相对 URL，server function 首次调用
-        // 就会因 RelativeUrlWithoutBase panic。
-        // 这里绕过 LaunchBuilder，直接启动 web renderer；wasm 的 fetch 只使用 URL 的 path，
-        // 因此占位 origin 即可满足 URL 解析，同时保留二级路径前缀。
-        // 注意：用运行时 base path（从 meta 读），实现一次构建任意子路径部署。
+        // 绕过 LaunchBuilder 直接启动 web renderer：它会在有 base_path 时拼出
+        // 没有 scheme 的 server URL，导致 server function 首次调用 panic。
+        // 这里用运行时 base path（从 meta 读）给 server function 路径加前缀，
+        // 一次构建即可部署到任意子路径。wasm 的 fetch 只取 URL 的 path，
+        // 因此占位 origin 不会影响实际同域请求。
         let base = pages::showcase::runtime_base_path();
         let base = base.trim_matches('/');
         if !base.is_empty() {
@@ -122,15 +152,7 @@ fn main() {
             dioxus::fullstack::set_server_url(url);
         }
 
-        // 关键：给 router 注入带 prefix 的 WebHistory。
-        // Dioxus router 自身不感知 base path，会拿完整 pathname（如 /portfolio/admin）去匹配
-        // 路由表（/、/admin...），子路径下必然匹配失败而跳到 404。
-        // WebHistory 的 prefix 会在路由匹配前剥掉 /portfolio，并在导航时加回去。
-        // 不这么做的话，SSR 正常但 hydration 后「突然跳 404」。
-        let prefix = if base.is_empty() { None } else { Some(base.to_string()) };
-        let history = std::rc::Rc::new(dioxus::web::WebHistory::new(prefix, true));
-        let cfg = dioxus::web::Config::default().history(history);
-        dioxus::web::launch::launch_cfg(App, cfg);
+        dioxus::web::launch::launch_cfg(App, dioxus::web::Config::default());
     }
     #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
     dioxus::launch(App);
