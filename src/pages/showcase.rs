@@ -5,16 +5,42 @@ use crate::models::Work;
 use dioxus::prelude::*;
 use std::collections::HashMap;
 
-/// 静态资源 URL：带 BASE_PATH 前缀。
-/// 服务端读 DIOXUS_ASSET_ROOT 环境变量，客户端读 index.html 中的 meta 标签。
-/// 静态资源 URL：带 BASE_PATH 前缀。
-/// Dioxus 在 release 构建时把 DIOXUS_ASSET_ROOT 编译进 wasm 与服务端二进制，
-/// 因此 BASE_PATH 必须与构建时保持一致（详见 README「二级路径部署」）。
+/// 把原始 base path 规范化为 `/xxx` 或空串。
+fn normalize(raw: &str) -> String {
+    let s = raw.trim().trim_matches('/');
+    if s.is_empty() { String::new() } else { format!("/{s}") }
+}
+
+/// 运行时读取 BASE_PATH（如 /portfolio，空串表示根路径）。
+///
+/// 关键：`dioxus::cli_config::base_path()` 在 release 下是编译期常量，无法运行时切换。
+/// 这里改为运行时读取，实现「一次构建、任意子路径部署」：
+///   - 浏览器（wasm）：读 index.html 的 <meta name="DIOXUS_ASSET_ROOT" content="/portfolio">，
+///     该 meta 由容器 entrypoint 在启动时按 BASE_PATH 注入。
+///   - 服务端（SSR）：读进程环境变量 BASE_PATH。
+/// 结果缓存一次，避免每次 asset() 调用都查 DOM。
+pub(crate) fn runtime_base_path() -> String {
+    use std::sync::OnceLock;
+    static BASE: OnceLock<String> = OnceLock::new();
+    BASE.get_or_init(|| {
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        {
+            normalize(&dioxus::cli_config::get_meta_contents("DIOXUS_ASSET_ROOT").unwrap_or_default())
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
+        {
+            normalize(&std::env::var("BASE_PATH").unwrap_or_default())
+        }
+    })
+    .clone()
+}
+
+/// 静态资源 URL：带运行时 BASE_PATH 前缀。
 pub fn asset(path: &str) -> String {
     if path.starts_with("http://") || path.starts_with("https://") {
         return path.to_string();
     }
-    let base = dioxus::cli_config::base_path().unwrap_or_default();
+    let base = runtime_base_path();
     let base = base.trim_matches('/');
     let p = path.trim_start_matches('/');
     if base.is_empty() {

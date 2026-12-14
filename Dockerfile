@@ -1,6 +1,9 @@
 # ============================================================
 # MediaHub — Dioxus fullstack 单容器镜像（Alpine）
 # 多阶段构建：builder 编译 wasm + server，runtime 只保留二进制与静态资源
+#
+# 一次构建、任意子路径部署：BASE_PATH 在运行时由 entrypoint.sh 应用到静态资源，
+# 构建阶段不再依赖 BASE_PATH（wasm 运行时读 meta，server 运行时读环境变量）。
 # ============================================================
 
 # ---------- Stage 1: 构建环境 ----------
@@ -40,23 +43,17 @@ COPY src ./src
 COPY assets ./assets
 COPY scripts ./scripts
 
-ARG BASE_PATH=""
-# Dioxus 在 release 构建时把 base_path 编译进 wasm 与服务端二进制，
-# 因此 BASE_PATH 必须在构建阶段传入，且必须与运行时环境变量一致。
-# 注意：根路径部署时必须让 DIOXUS_ASSET_ROOT 未设置；设为空串会被 Dioxus 当成 "/" 前缀导致路由 404。
-ENV BASE_PATH=${BASE_PATH}
-
 # 1) 构建 wasm 客户端（输出到 target/dx/mediahub/release/web/public）
 # 用包装脚本后台运行 dx：dioxus-cli 0.7.10 在 musl 下产物生成后偶尔不退出，
 # 脚本轮询成功日志，产物就绪即结束 CLI 进程，避免 CI 6 小时超时被取消。
+# 注意：构建期不设 DIOXUS_ASSET_ROOT —— base path 全部由运行时处理。
 RUN sh scripts/dx-build-ci.sh
 
 # 2) 构建 server 二进制（release）
-RUN if [ -n "${BASE_PATH}" ]; then export DIOXUS_ASSET_ROOT="${BASE_PATH}"; fi \
-    && cargo build --release --features server --bin mediahub
+RUN cargo build --release --features server --bin mediahub
 
-# 3) 后处理静态资源：合并 CSS/图片、按 BASE_PATH 重写 index.html
-RUN BASE_PATH="${BASE_PATH}" python3 scripts/prepare-assets.py \
+# 3) 后处理静态资源：产出「路径无关」模板（BASE_PATH 由 entrypoint 运行时应用）
+RUN python3 scripts/prepare-assets.py \
         target/dx/mediahub/release/web/public /build/runtime-assets
 
 # ---------- Stage 2: 运行镜像 ----------
@@ -70,12 +67,14 @@ WORKDIR /app
 
 # server 二进制（musl 静态链接，Alpine 直接可运行）
 COPY --from=builder /build/target/release/mediahub /app/mediahub
-# 静态资源（含 wasm/js/css/img）
-COPY --from=builder /build/runtime-assets /app/public
+# 路径无关静态资源模板 + 运行时入口脚本
+COPY --from=builder /build/runtime-assets /app/public.dist
+COPY --from=builder /build/scripts/entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
 
 # 数据库目录可被 volume 覆盖
 VOLUME ["/app/data"]
 
 EXPOSE 8789
 
-ENTRYPOINT ["/app/mediahub"]
+ENTRYPOINT ["/app/entrypoint.sh"]

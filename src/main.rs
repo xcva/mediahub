@@ -113,7 +113,8 @@ fn main() {
         // 就会因 RelativeUrlWithoutBase panic。
         // 这里绕过 LaunchBuilder，直接启动 web renderer；wasm 的 fetch 只使用 URL 的 path，
         // 因此占位 origin 即可满足 URL 解析，同时保留二级路径前缀。
-        let base = dioxus::cli_config::base_path().unwrap_or_default();
+        // 注意：用运行时 base path（从 meta 读），实现一次构建任意子路径部署。
+        let base = pages::showcase::runtime_base_path();
         let base = base.trim_matches('/');
         if !base.is_empty() {
             let url: &'static str =

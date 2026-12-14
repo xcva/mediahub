@@ -8,8 +8,6 @@ pub struct Config {
     pub addr: String,
     /// 数据库文件路径
     pub db_path: PathBuf,
-    /// 静态资源目录（编译进镜像的 assets）
-    pub assets_dir: PathBuf,
     /// 本地上传目录；默认放在数据库同级的 uploads 下，随数据卷持久化
     pub upload_dir: PathBuf,
     /// 站点子路径，如 /portfolio；空表示根路径
@@ -44,9 +42,6 @@ impl Config {
             db_path,
             upload_dir: PathBuf::from(
                 env::var("UPLOAD_DIR").unwrap_or_else(|_| default_upload_dir.to_string_lossy().into()),
-            ),
-            assets_dir: PathBuf::from(
-                env::var("ASSETS_DIR").unwrap_or_else(|_| "/app/assets".to_string()),
             ),
             base_path,
             admin_user: env::var("ADMIN_USER").unwrap_or_else(|_| "admin".to_string()),

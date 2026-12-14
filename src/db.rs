@@ -76,12 +76,6 @@ impl Database {
         rows.collect()
     }
 
-    pub fn get_work(&self, id: i64) -> SqlResult<Option<Work>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT * FROM works WHERE id=?1", params![id], Self::map_work)
-            .optional()
-    }
-
     pub fn create_work(&self, w: &Work) -> SqlResult<i64> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

@@ -4,7 +4,7 @@
 
 - ✅ 单个 Rust 服务同时提供页面、静态资源与 API（无独立前端容器）
 - ✅ 后台防爆破：按 IP 计数，登录失败 3 次起递增封禁
-- ✅ 二级路径部署：通过 `BASE_PATH` 挂载到 `/portfolio/` 这类子目录
+- ✅ 二级路径部署：`BASE_PATH` 为纯运行时配置，一次构建即可在根路径/任意子路径间切换，无需重建镜像
 - ✅ 会话用 HMAC-SHA256 签名 Cookie（HttpOnly / SameSite / 可选 Secure）
 - ✅ 图片、CSS 全部本地化，不依赖任何 CDN，可离线运行
 - ✅ 后台可上传本地头像与照片分组，文件写入数据卷持久化
@@ -26,7 +26,10 @@ mediahub/
 │   ├── components.rs     # 内联 SVG 图标等公共组件
 │   └── pages/            # showcase / login / admin 三个页面组件
 ├── assets/               # Tailwind 源、编译后的 app.css、图片
-├── scripts/prepare-assets.py  # 构建后静态资源处理（子路径重写）
+├── scripts/
+│   ├── prepare-assets.py # 构建后生成路径无关静态资源模板
+│   ├── entrypoint.sh     # 容器启动时按 BASE_PATH 重写资源路径
+│   └── dx-build-ci.sh    # CI 中构建 wasm（绕过 dioxus-cli 挂起）
 ├── Dockerfile            # 多阶段构建
 ├── docker-compose.yml
 └── .env.example
@@ -66,7 +69,7 @@ docker compose logs -f mediahub
 
 ### 2.3 子路径部署（二级路径）
 
-例如希望整站挂在 `https://example.com/portfolio/` 下：
+例如希望整站挂在 `https://example.com/portfolio/` 下，只改 compose 顶部配置区：
 
 ```yaml
 # docker-compose.yml 顶部配置区
@@ -74,10 +77,10 @@ base_path: &base_path "/portfolio"
 cookie_secure: &cookie_secure "1"   # HTTPS 场景建议开启
 ```
 
-然后重新构建并启动（**BASE_PATH 同时作用于构建和运行，修改后必须重新 build**）：
+然后重启即可（**不需要重新构建镜像**）：
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
 
 访问路径：
@@ -91,9 +94,10 @@ docker compose up -d --build
 
 静态资源、WASM、API、Cookie Path 均自动带 `/portfolio` 前缀。`/portfolio`（无尾斜杠）会 307 跳转到 `/portfolio/`。
 
-> 注意：`BASE_PATH` 不需要以 `/` 结尾。应用内部会自动规范化。配置区通过 YAML 锚点让构建参数与运行环境变量使用同一个值，改顶部一处即可。
->
-> **重要**：Dioxus 0.7 在 release 构建时就把 `DIOXUS_ASSET_ROOT` 编译进 wasm 和服务端二进制（路由前缀、server function 请求路径、静态资源路径、图片 URL 全部依赖它）。因此 `BASE_PATH` 是**构建期配置**，不是纯运行时配置：换二级路径必须重新构建镜像（Dockerfile 已通过 `ARG BASE_PATH` 自动处理），不能只改 `.env` 后 `docker compose restart`。
+> `BASE_PATH` 不需要以 `/` 结尾，应用内部会自动规范化。
+
+> **一次构建、任意路径**：本项目把 base path 做成了纯运行时配置——同一个镜像既可用于根路径，也可用于 `/portfolio` 等任意子路径，切换只需改 compose 的 `base_path` 然后 `docker compose up -d`，无需重新构建。
+> 实现原理：容器启动时 `entrypoint.sh` 按 `BASE_PATH` 从路径无关模板生成静态资源（重写 index.html / JS / CSS 的资源前缀并注入 `<meta name="DIOXUS_ASSET_ROOT">`）；浏览器端 wasm 运行时读该 meta，服务端读环境变量，两者一致。因此**构建镜像时不再需要传 `BASE_PATH`**。
 
 ## 3. nginx 反向代理配置
 
@@ -145,7 +149,7 @@ server {
 }
 ```
 
-配套 `.env`：`BASE_PATH=/portfolio`、`COOKIE_SECURE=1`。
+配套在 compose 顶部配置区设置 `base_path: "/portfolio"`、`cookie_secure: "1"`，然后 `docker compose up -d`（无需重建）。
 
 > 如果集群里有多层反代，请只信任你的第一层 nginx 设置的 `X-Forwarded-For`；本应用取最左侧 IP。非反代场景可设 `TRUST_PROXY=0`，改用 TCP 连接的来源 IP。
 
@@ -153,7 +157,7 @@ server {
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `BASE_PATH` | 空 | 站点二级路径，如 `/portfolio`；空为根路径。**构建与运行需一致** |
+| `BASE_PATH` | 空 | 站点二级路径，如 `/portfolio`；空为根路径。**纯运行时配置**，容器启动时自动应用到静态资源，改后 `up -d` 即可，无需重建镜像 |
 | `ADDR` | `0.0.0.0:8789` | 服务监听地址 |
 | `DB_PATH` | `/app/data/mediahub.db` | SQLite 数据库路径（位于 bind mount 数据目录内） |
 | `UPLOAD_DIR` | 数据库同级 `uploads/` | 本地上传图片目录；默认落在 bind mount 数据目录内 |
@@ -218,12 +222,14 @@ cargo install dioxus-cli --version 0.7.10 --locked
 npm install
 npx tailwindcss -c tailwind.config.js -i assets/tailwind.css -o assets/app.css --minify
 
-# 构建前端（根路径部署直接构建；子路径部署用 env DIOXUS_ASSET_ROOT=/portfolio）
-# 注意：根路径时必须「不设置」该变量，设为空串会被 Dioxus 当成 "/" 前缀导致路由 404。
+# 构建前端（无需设置 DIOXUS_ASSET_ROOT —— base path 是运行时配置）
 dx build --platform web --no-default-features --features web
 
-# 准备静态资源（按 BASE_PATH 生成 runtime/public）
-BASE_PATH="" python3 scripts/prepare-assets.py target/dx/mediahub/debug/web/public runtime/public
+# 准备静态资源模板（路径无关，输出到 runtime/public 供本地服务读取）
+python3 scripts/prepare-assets.py target/dx/mediahub/debug/web/public runtime/public
+# 本地直跑没有容器 entrypoint，需把模板里的 __BASE_PATH__ / __BASE__ 填成空（根路径）：
+sed -i 's|content="__BASE_PATH__"|content=""|' runtime/public/index.html
+sed -i 's|__BASE__||g' runtime/public/assets/fonts.css
 
 # 启动服务
 DIOXUS_PUBLIC_PATH=$PWD/runtime/public \
@@ -235,13 +241,20 @@ cargo run --features server
 
 浏览器打开 `http://127.0.0.1:8789/`。修改前端代码后重新执行 `dx build` 与 prepare 脚本；仅修改 server 代码时 `cargo run` 会自动重编译。
 
-本地做二级路径开发时，构建前端与启动服务都要带同一个前缀：
+本地做二级路径开发时（借用 `scripts/entrypoint.sh` 的等价逻辑）：
 
 ```bash
-DIOXUS_ASSET_ROOT=/portfolio dx build --platform web --no-default-features --features web
-BASE_PATH=/portfolio python3 scripts/prepare-assets.py target/dx/mediahub/debug/web/public runtime/public
+python3 scripts/prepare-assets.py target/dx/mediahub/debug/web/public runtime/public
+BASE_PATH=/portfolio sh -c '
+  sed -i "s|content=\"__BASE_PATH__\"|content=\"$BASE_PATH\"|" runtime/public/index.html
+  sed -i "s|/assets/|$BASE_PATH/assets/|g" runtime/public/index.html
+  find runtime/public -name "*.js" -exec sed -i "s|/assets/|$BASE_PATH/assets/|g" {} +
+  sed -i "s|__BASE__|$BASE_PATH|g" runtime/public/assets/fonts.css
+'
 DIOXUS_PUBLIC_PATH=$PWD/runtime/public BASE_PATH=/portfolio DB_PATH=$PWD/data/mediahub.db cargo run --features server
 ```
+
+> 生产环境由容器 entrypoint 自动完成上述重写，无需手动执行。
 
 ## 8. 安全建议（生产）
 

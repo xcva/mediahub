@@ -18,8 +18,8 @@ x-config:
 
 services:
   mediahub:
-    # 改成你自己的镜像地址：ghcr.io/<GitHub用户名>/<仓库名>:latest
-    image: ghcr.io/YOUR_USERNAME/YOUR_REPO:latest
+    # 云端构建推送的镜像地址
+    image: ghcr.io/xcva/mediahub:latest
     container_name: mediahub
     restart: unless-stopped
     # host 网络：容器直接监听宿主机端口，无需 ports 映射

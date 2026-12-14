@@ -24,8 +24,7 @@
 推送到 `main` 后 Actions 会自动构建。也可以手动触发：
 
 - 打开仓库的 **Actions** 标签 → 左侧选 **Build & Push Image** → **Run workflow**。
-- 子路径部署时，在 `base_path` 输入 `/portfolio`；根路径留空。
-- 仓库 Settings → Secrets and variables → Variables 里可加一个 `BASE_PATH` 变量，作为手动触发之外的默认值。
+- `base_path` 输入保持留空即可——base path 是**纯运行时配置**，同一个镜像可用于根路径和任意子路径，构建时不需要指定。（该输入保留仅为兼容旧流程，填了也不影响镜像。）
 
 构建产物会推送到 `ghcr.io/<用户名>/<仓库名>:latest`（同时打一个 commit sha 标签）。
 首次构建因为要从零编译 Dioxus/wasm，约需 10-20 分钟；后续有缓存会快很多。
@@ -41,7 +40,7 @@
 
 2. 把项目里的 `docker-compose.server.yml` 上传到服务器，改两处：
    - `image:` 改成你的实际镜像地址 `ghcr.io/<用户名>/<仓库名>:latest`；
-   - 配置区里的密码、`session_secret`、`base_path` 等按实际情况改。**`base_path` 必须和云端构建时一致。**
+   - 配置区里的密码、`session_secret` 按实际情况改；`base_path` 按需填（根路径留空，子路径填 `/portfolio`），**纯运行时生效，改后 `up -d` 即可，无需重建镜像**。
 
 3. 拉取并启动：
    ```bash
@@ -67,5 +66,5 @@ docker compose -f docker-compose.server.yml pull && docker compose -f docker-com
 
 - **拉不到 ghcr.io（网络问题）**：国内服务器访问 GHCR 可能不稳定。可选方案：把 workflow 里的 registry 换成 Docker Hub，或在服务器上配置代理；镜像本身是标准的 linux/amd64，可直接 `docker save`/`docker load` 离线迁移。
 - **`denied: denied`**：镜像是 Private 而服务器没登录，或 PAT 没勾 `read:packages`。
-- **登录页空白/资源 404**：`base_path` 构建期与运行期不一致。改了子路径必须重新触发云端构建，并同步改服务器 compose 的 `base_path`。
+- **登录页空白/资源 404**：检查 compose 的 `base_path` 是否与 nginx 反代路径一致（根路径留空、子路径填 `/portfolio`），改后 `docker compose up -d` 重启即可；无需重建镜像。若 nginx 反代子路径，务必保留路径前缀转发给应用（不要在 nginx 里 strip 前缀）。
 - **登录失败**：若设了 `COOKIE_SECURE=1`，必须用 HTTPS 访问；HTTP 本地测试请设为 `0`。
