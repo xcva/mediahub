@@ -816,13 +816,13 @@ fn AddWorkModal(on_close: EventHandler<()>, on_added: EventHandler<()>) -> Eleme
     rsx! {
         div { class: "fixed inset-0 z-50 bg-light-on-surface/50 flex items-center justify-center p-gutter-sm sm:p-gutter-lg",
             onclick: move |_| on_close.call(()),
-            div { class: "w-full max-w-md bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md sm:p-gutter-lg flex flex-col gap-gutter-md shadow-xl",
+            div { class: "w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md sm:p-gutter-lg flex flex-col gap-gutter-md shadow-xl",
                 onclick: move |e: Event<MouseData>| e.stop_propagation(),
                 div { class: "flex items-center justify-between pb-gutter-sm border-b border-light-outline-variant",
-                    h3 { class: "font-title text-title-md", "添加新作品 (S3 直传)" }
+                    h3 { class: "font-title text-title-md", "添加新作品" }
                     button { class: "p-gutter-xs rounded text-light-on-surface-variant hover:text-light-on-surface", onclick: move |_| on_close.call(()), {icon(Icon::Close, "w-5 h-5")} }
                 }
-                form { class: "flex flex-col gap-gutter-md", onsubmit: move |e| {
+                form { class: "flex flex-col gap-gutter-lg", onsubmit: move |e| {
                     e.prevent_default();
                     let t = title();
                     // 组图每行一个；第一张自动作为封面，未填组图时回退到单张封面
@@ -843,44 +843,62 @@ fn AddWorkModal(on_close: EventHandler<()>, on_added: EventHandler<()>) -> Eleme
                         }
                     });
                 },
-                    Field { label: "作品标题", value: title(), on_input: move |v| title.set(v) }
-                    div { class: "grid grid-cols-2 gap-gutter-md",
-                        label { class: "flex flex-col gap-gutter-xs",
-                            span { class: "font-label text-label-sm text-light-on-surface-variant", "媒体类型" }
-                            select { class: "rounded border border-light-outline-variant bg-light-surface text-light-on-surface font-body text-body-md px-gutter-md py-gutter-sm",
-                                value: media_type(),
-                                onchange: move |e| {
-                                    let t = e.value();
-                                    let prefix = if t == "video" { "videos/" } else { "photos/" };
-                                    let name = if t == "video" { "new-upload.mp4" } else { "new-upload.jpg" };
-                                    s3_key.set(format!("{prefix}{name}"));
-                                    media_type.set(t);
-                                },
-                                option { value: "video", "视频" }
-                                option { value: "photo", "照片" }
+                    // 基础信息
+                    div { class: "flex flex-col gap-gutter-sm",
+                        span { class: "font-label text-label-sm text-light-on-surface-variant", "基础信息" }
+                        Field { label: "作品标题", value: title(), on_input: move |v| title.set(v) }
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-gutter-md",
+                            label { class: "flex flex-col gap-gutter-xs",
+                                span { class: "font-label text-label-sm text-light-on-surface-variant", "媒体类型" }
+                                select { class: "rounded border border-light-outline-variant bg-light-surface text-light-on-surface font-body text-body-md px-gutter-md py-gutter-sm",
+                                    value: media_type(),
+                                    onchange: move |e| {
+                                        let t = e.value();
+                                        let prefix = if t == "video" { "videos/" } else { "photos/" };
+                                        let name = if t == "video" { "new-upload.mp4" } else { "new-upload.jpg" };
+                                        s3_key.set(format!("{prefix}{name}"));
+                                        media_type.set(t);
+                                    },
+                                    option { value: "video", "视频" }
+                                    option { value: "photo", "照片" }
+                                }
                             }
-                        }
-                        Field { label: "分类标签", value: category(), on_input: move |v| category.set(v) }
-                    }
-                    label { class: "flex flex-col gap-gutter-xs",
-                        span { class: "font-label text-label-sm text-light-on-surface-variant", "上传媒体文件至 S3" }
-                        input {
-                            r#type: "file", accept: "image/*,video/*",
-                            class: "block w-full text-body-md text-light-on-surface-variant file:mr-gutter-sm file:py-gutter-xs file:px-gutter-sm file:rounded file:border file:border-light-outline-variant file:bg-light-surface-container-low file:text-light-on-surface file:font-body file:text-label-lg hover:file:border-light-primary",
-                            onchange: move |e: Event<FormData>| {
-                                let files = e.files();
-                                let prefix = if media_type() == "video" { "videos/" } else { "photos/" };
-                                let name = files.first().map(|f| f.name().to_string())
-                                    .unwrap_or_else(|| "new-upload".into());
-                                s3_key.set(format!("{prefix}{name}"));
-                            },
+                            Field { label: "分类标签", value: category(), on_input: move |v| category.set(v) }
                         }
                     }
-                    Field { label: "封面图路径（组图为空时使用）", value: image(), on_input: move |v| image.set(v) }
-                    ImageGroupEditor { images: images, cover: image }
-                    Field { label: "S3 Object Key", value: s3_key(), on_input: move |v| s3_key.set(v) }
+
+                    // 媒体文件与存储路径
+                    div { class: "flex flex-col gap-gutter-sm border-t border-light-outline-variant pt-gutter-md",
+                        span { class: "font-label text-label-sm text-light-on-surface-variant", "媒体文件与存储路径" }
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-gutter-md",
+                            label { class: "flex flex-col gap-gutter-xs",
+                                span { class: "font-label text-label-sm text-light-on-surface-variant", "本地文件（可选）" }
+                                input {
+                                    r#type: "file", accept: "image/*,video/*",
+                                    class: "block w-full text-body-md text-light-on-surface-variant file:mr-gutter-sm file:py-gutter-xs file:px-gutter-sm file:rounded file:border file:border-light-outline-variant file:bg-light-surface-container-low file:text-light-on-surface file:font-body file:text-label-lg hover:file:border-light-primary",
+                                    onchange: move |e: Event<FormData>| {
+                                        let files = e.files();
+                                        let prefix = if media_type() == "video" { "videos/" } else { "photos/" };
+                                        let name = files.first().map(|f| f.name().to_string())
+                                            .unwrap_or_else(|| "new-upload".into());
+                                        s3_key.set(format!("{prefix}{name}"));
+                                    },
+                                }
+                                span { class: "font-body text-label-sm text-light-on-surface-variant", "仅用于自动填写 Object Key，不在此处上传。" }
+                            }
+                            Field { label: "S3 Object Key", value: s3_key(), on_input: move |v| s3_key.set(v) }
+                        }
+                    }
+
+                    // 封面与组图
+                    div { class: "flex flex-col gap-gutter-sm border-t border-light-outline-variant pt-gutter-md",
+                        span { class: "font-label text-label-sm text-light-on-surface-variant", "封面与组图" }
+                        Field { label: "封面图路径（组图为空时使用）", value: image(), on_input: move |v| image.set(v) }
+                        ImageGroupEditor { images: images, cover: image }
+                    }
+
                     if let Some(e) = err() { p { class: "text-light-error font-body text-body-md", "{e}" } }
-                    div { class: "flex items-center justify-end gap-gutter-sm pt-gutter-sm",
+                    div { class: "flex items-center justify-end gap-gutter-sm border-t border-light-outline-variant pt-gutter-md",
                         button { r#type: "button", class: "px-gutter-md py-gutter-xs rounded border border-light-outline-variant text-light-on-surface-variant hover:text-light-on-surface font-body text-label-lg", onclick: move |_| on_close.call(()), "取消" }
                         button { r#type: "submit", class: "px-gutter-md py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-lg", "添加作品" }
                     }
