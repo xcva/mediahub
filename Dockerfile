@@ -47,8 +47,9 @@ ARG BASE_PATH=""
 ENV BASE_PATH=${BASE_PATH}
 
 # 1) 构建 wasm 客户端（输出到 target/dx/mediahub/release/web/public）
-RUN if [ -n "${BASE_PATH}" ]; then export DIOXUS_ASSET_ROOT="${BASE_PATH}"; fi \
-    && dx build --platform web --release --no-default-features --features web
+# 用包装脚本后台运行 dx：dioxus-cli 0.7.10 在 musl 下产物生成后偶尔不退出，
+# 脚本轮询成功日志，产物就绪即结束 CLI 进程，避免 CI 6 小时超时被取消。
+RUN sh scripts/dx-build-ci.sh
 
 # 2) 构建 server 二进制（release）
 RUN if [ -n "${BASE_PATH}" ]; then export DIOXUS_ASSET_ROOT="${BASE_PATH}"; fi \
