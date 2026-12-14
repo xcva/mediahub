@@ -8,6 +8,9 @@
 - ✅ 会话用 HMAC-SHA256 签名 Cookie（HttpOnly / SameSite / 可选 Secure）
 - ✅ 图片、CSS 全部本地化，不依赖任何 CDN，可离线运行
 - ✅ 后台可上传本地头像与照片分组，文件写入数据卷持久化
+- ✅ 视频可按「系列/合集」分组，作品支持上移/下移排序
+- ✅ 首页视频卡片默认只显示封面，点击后才在预览弹窗播放
+- ✅ 静态资源分级缓存：内容哈希的 JS/WASM 永久缓存，上传文件一年 immutable，HTML/API 不缓存
 - ✅ docker-compose 一键构建运行，数据卷持久化
 
 ---
@@ -203,11 +206,19 @@ server {
 docker compose down          # 数据保留在 ./data
 ```
 
-本地上传支持 `jpg / png / webp / gif / avif` 图片（单张 12 MB）和 `mp4 / webm / ogg / m4v` 视频（单个 2 GB）。文件通过原始二进制接口流式落盘，超过 8 MB 自动分片并并发上传，分片大小与并发数可在后台「存储与上传」调整；上传后返回 `uploads/xxx.jpg` 形式路径，公开页会自动带上 `BASE_PATH` 前缀。
+本地上传支持 `jpg / png / webp / gif / avif` 图片（服务端上限 12 MB，超出时浏览器会自动压缩为 WebP）和 `mp4 / webm / ogg / m4v` 视频（单个 2 GB）。文件通过原始二进制接口流式落盘，超过 8 MB 自动分片并并发上传，分片大小与并发数可在后台「存储与上传」调整；上传后返回 `uploads/xxx.jpg` 形式路径，公开页会自动带上 `BASE_PATH` 前缀。
+
+缓存策略：
+
+- `/uploads/*`：文件名带时间戳、内容不会原地变化，使用 `Cache-Control: public, max-age=31536000, immutable`，并支持 Range 请求；视频回看与拖动进度条会命中浏览器缓存。
+- Dioxus 生成的 `*-dxh<hash>.js` / `.wasm`：文件名含内容哈希，同样一年 immutable。
+- `app.css` / `fonts.css`：文件名固定，使用 `no-cache` 回源验证；未修改时返回 304，避免部署后旧样式。
+- 图片/字体：1 天到 7 天的浏览器缓存。
+- HTML 与 `/api/*`：`no-store`，后台改完设置或联系方式后立即生效，不会被旧页面缓存挡住。
 
 表结构：
 
-- `works`：作品（标题、类型、分类、年份、时长、器材参数、描述、封面、多图分组、S3 key、是否首页展示、排序）
+- `works`：作品（标题、类型、分类、视频系列、年份、时长、器材参数、描述、封面、多图分组、S3 key、是否首页展示、排序）
 - `settings`：站点设置（名片、展示开关、S3 配置，KV 存储）
 - `login_attempts`：IP 失败计数与封禁截止时间
 

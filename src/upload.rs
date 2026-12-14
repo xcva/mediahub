@@ -19,6 +19,9 @@ use std::collections::HashMap;
 pub const DEFAULT_CHUNK_MB: u64 = 8;
 /// 默认并发分片数。
 pub const DEFAULT_PARALLEL: usize = 6;
+/// 与 server/upload_server.rs 保持一致：图片上限 12 MB。
+#[cfg(target_arch = "wasm32")]
+pub const MAX_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UploadConfig {
@@ -164,11 +167,13 @@ pub async fn upload_one(
     file_count: usize,
 ) -> Result<String, String> {
     let name = file.name();
-    let size = file.size();
-    if size == 0 {
+    let original_size = file.size();
+    if original_size == 0 {
         return Err(format!("{name} 是空文件"));
     }
-    let bytes_total = total_bytes.max(base_bytes + size);
+    // 进度始终按原始字节数计算：压缩后实际发送更少，但用户看到的是
+    // 「这张 28 MB 的照片已经处理完」，整批总量也不会因压缩而错位。
+    let bytes_total = total_bytes.max(base_bytes + original_size);
     let base = UploadStatus {
         active: true,
         phase: "准备上传".into(),
@@ -183,14 +188,32 @@ pub async fn upload_one(
     };
     status.set(base.clone());
 
-    let result = async {
-        if size <= cfg.chunk_bytes {
-            upload_single(file, &name, size, status, cfg, base.clone()).await
-        } else {
-            upload_chunked(file, &name, status, cfg, base.clone()).await
+    // 超过服务端图片上限时先在浏览器压缩，避免用户手动处理。
+    let mut upload_name = name.clone();
+    let mut prepared: Option<Vec<u8>> = None;
+    let mut compress_error: Option<String> = None;
+    if is_image_name(&name) && original_size > MAX_IMAGE_BYTES {
+        let mut st = base.clone();
+        st.phase = format!("图片 {}，正在压缩…", fmt_bytes(original_size));
+        status.set(st);
+        match compress_image(file, &name).await {
+            Ok((compressed_name, bytes)) => {
+                upload_name = compressed_name;
+                prepared = Some(bytes);
+            }
+            Err(e) => compress_error = Some(e),
         }
     }
-    .await;
+
+    let result = if let Some(e) = compress_error {
+        Err(e)
+    } else if let Some(bytes) = prepared {
+        upload_single_bytes(&upload_name, bytes, status, base.clone(), original_size).await
+    } else if original_size <= cfg.chunk_bytes {
+        upload_single(file, &name, original_size, status, cfg, base.clone()).await
+    } else {
+        upload_chunked(file, &name, status, cfg, base.clone()).await
+    };
 
     match &result {
         Ok(_) => {
@@ -198,7 +221,7 @@ pub async fn upload_one(
             st.active = true;
             st.phase = "已上传".into();
             st.files_done = file_index;
-            st.bytes_done = base_bytes + size;
+            st.bytes_done = base_bytes + original_size;
             status.set(st);
         }
         Err(e) => {
@@ -447,6 +470,160 @@ async fn new_upload_id() -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn is_image_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn replace_ext(name: &str, ext: &str) -> String {
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    format!("{stem}.{ext}")
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fit_dimensions(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
+    let longest = w.max(h);
+    if longest <= max_edge {
+        return (w.max(1), h.max(1));
+    }
+    let scale = max_edge as f64 / longest as f64;
+    (
+        ((w as f64 * scale).round() as u32).max(1),
+        ((h as f64 * scale).round() as u32).max(1),
+    )
+}
+
+/// 用 canvas 把超大图片压到 12 MB 以内，返回（新文件名, 图片字节）。
+/// 优先 WebP（保留透明通道）；浏览器不支持时 canvas 会回退为 PNG。
+#[cfg(target_arch = "wasm32")]
+async fn compress_image(file: &FileData, name: &str) -> Result<(String, Vec<u8>), String> {
+    if name.to_ascii_lowercase().ends_with(".gif") {
+        return Err("GIF 超过 12 MB，自动压缩会丢失动画；请先手动压缩或转成视频后上传".into());
+    }
+    let file = file
+        .inner()
+        .downcast_ref::<web_sys::File>()
+        .ok_or_else(|| "无法读取浏览器文件对象".to_string())?;
+    let url = web_sys::Url::create_object_url_with_blob(file)
+        .map_err(|_| "无法读取待压缩图片".to_string())?;
+
+    let result = async {
+        let image = web_sys::HtmlImageElement::new().map_err(|_| "无法创建图片解码器".to_string())?;
+        let loaded = js_sys::Promise::new(&mut |resolve, reject| {
+            let resolve_load = resolve.clone();
+            let onload = Closure::once_into_js(move || {
+                let _ = resolve_load.call0(&JsValue::NULL);
+            });
+            image.set_onload(Some(onload.unchecked_ref()));
+            let reject_load = reject.clone();
+            let onerror = Closure::once_into_js(move || {
+                let _ = reject_load.call1(&JsValue::NULL, &JsValue::from_str("图片解码失败"));
+            });
+            image.set_onerror(Some(onerror.unchecked_ref()));
+            image.set_src(&url);
+        });
+        JsFuture::from(loaded)
+            .await
+            .map_err(|_| format!("无法解码图片 {name}"))?;
+        image.set_onload(None);
+        image.set_onerror(None);
+
+        let (nw, nh) = (image.natural_width(), image.natural_height());
+        if nw == 0 || nh == 0 {
+            return Err(format!("图片 {name} 尺寸无效"));
+        }
+
+        let canvas = web_sys::window()
+            .ok_or_else(|| "无法访问浏览器窗口".to_string())?
+            .document()
+            .ok_or_else(|| "无法访问浏览器文档".to_string())?
+            .create_element("canvas")
+            .map_err(|_| "无法创建图片压缩画布".to_string())?
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .map_err(|_| "图片压缩画布类型错误".to_string())?;
+        let ctx = canvas
+            .get_context("2d")
+            .map_err(|_| "无法创建图片压缩上下文".to_string())?
+            .ok_or_else(|| "无法创建图片压缩上下文".to_string())?
+            .dyn_into::<web_sys::CanvasRenderingContext2d>()
+            .map_err(|_| "图片压缩上下文类型错误".to_string())?;
+
+        // 逐级降低尺寸与质量；正常照片第一档就远小于 12 MB。
+        let mut last_len = 0u64;
+        for (max_edge, quality) in [(2560u32, 0.86f64), (2048, 0.8), (1600, 0.72)] {
+            let (cw, ch) = fit_dimensions(nw, nh, max_edge);
+            canvas.set_width(cw);
+            canvas.set_height(ch);
+            ctx.draw_image_with_html_image_element_and_dw_and_dh(
+                &image,
+                0.0,
+                0.0,
+                cw as f64,
+                ch as f64,
+            )
+            .map_err(|_| format!("压缩图片 {name} 失败"))?;
+
+            let blob = canvas_to_blob(&canvas, quality).await?;
+            let mime = blob.type_();
+            let buffer = JsFuture::from(blob.array_buffer())
+                .await
+                .map_err(|_| "读取压缩结果失败".to_string())?;
+            let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+            last_len = bytes.len() as u64;
+            if !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES as usize {
+                let ext = match mime.as_str() {
+                    "image/webp" => "webp",
+                    "image/jpeg" => "jpg",
+                    _ => "png",
+                };
+                return Ok((replace_ext(name, ext), bytes));
+            }
+        }
+        Err(format!(
+            "自动压缩后仍有 {}，请在本地缩小图片尺寸后再上传",
+            fmt_bytes(last_len)
+        ))
+    }
+    .await;
+
+    let _ = web_sys::Url::revoke_object_url(&url);
+    result
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn canvas_to_blob(
+    canvas: &web_sys::HtmlCanvasElement,
+    quality: f64,
+) -> Result<web_sys::Blob, String> {
+    let promise = js_sys::Promise::new(&mut |resolve, reject| {
+        let reject_cb = reject.clone();
+        let callback = Closure::once_into_js(move |blob: JsValue| {
+            if blob.is_null() || blob.is_undefined() {
+                let _ = reject_cb.call1(&JsValue::NULL, &JsValue::from_str("图片编码失败"));
+            } else {
+                let _ = resolve.call1(&JsValue::NULL, &blob);
+            }
+        });
+        if let Err(e) = canvas.to_blob_with_type_and_encoder_options(
+            callback.unchecked_ref(),
+            "image/webp",
+            &JsValue::from_f64(quality),
+        ) {
+            let _ = reject.call1(&JsValue::NULL, &e);
+        }
+    });
+    let value = JsFuture::from(promise)
+        .await
+        .map_err(|_| "图片编码失败".to_string())?;
+    value
+        .dyn_into::<web_sys::Blob>()
+        .map_err(|_| "图片编码结果无效".to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
 async fn upload_single(
     file: &FileData,
     name: &str,
@@ -462,7 +639,24 @@ async fn upload_single(
     if bytes.is_empty() {
         return Err(format!("{name} 是空文件"));
     }
-    let meter = Meter::new(status, base, 0, size);
+    upload_single_bytes(name, bytes.to_vec(), status, base, size).await
+}
+
+/// 上传一段已在内存里的字节（例如浏览器压缩后的图片）。
+/// `logical_size` 用于进度展示：压缩图仍按原始文件大小推进，保证整批进度一致。
+#[cfg(target_arch = "wasm32")]
+async fn upload_single_bytes(
+    name: &str,
+    bytes: Vec<u8>,
+    status: Signal<UploadStatus>,
+    base: UploadStatus,
+    logical_size: u64,
+) -> Result<String, String> {
+    let actual_size = bytes.len() as u64;
+    if actual_size == 0 {
+        return Err(format!("{name} 是空文件"));
+    }
+    let meter = Meter::new(status, base, 0, logical_size);
     meter.add(0, true);
     let url = format!(
         "{}?name={}",
@@ -473,18 +667,19 @@ async fn upload_single(
     let progress = {
         let meter = meter.clone();
         let seen = seen.clone();
-        // onprogress 给的是「本次请求已发送的绝对字节」；重试会从 0 重新计数，
-        // 这里换算成增量，避免进度条因重试或回调重复而虚高。
+        // onprogress 给的是「本次请求已发送的绝对字节」；重试会从 0 重新计数。
+        // 压缩后实际字节变少，按比例映射回原始大小，进度条仍然平滑且能到 100%。
         Rc::new(move |loaded: u64| {
-            let loaded = loaded.min(size);
+            let loaded = loaded.min(actual_size);
+            let mapped = ((loaded as u128 * logical_size as u128) / actual_size as u128) as u64;
             let prev = seen.get();
-            if loaded > prev {
-                seen.set(loaded);
-                meter.add(loaded - prev, false);
+            if mapped > prev {
+                seen.set(mapped);
+                meter.add(mapped - prev, false);
             }
         })
     };
-    let result = xhr_put_retry(url, Rc::new(bytes.to_vec()), progress).await;
+    let result = xhr_put_retry(url, Rc::new(bytes), progress).await;
     if result.is_ok() {
         meter.finish_file();
     }

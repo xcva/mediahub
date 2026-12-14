@@ -8,6 +8,7 @@ pub struct Work {
     pub full_title: String,   // 弹窗完整标题（设计稿 data-title）
     pub media_type: String,   // video | photo
     pub category: String,
+    pub series: String,       // 视频系列/合集；空串表示未归组
     pub year: String,
     pub duration: String,
     pub specs: String,

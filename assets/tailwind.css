@@ -44,11 +44,3 @@ html { -webkit-font-smoothing: antialiased; }
 @media (hover: none) {
   .mh-card-img { transform: none !important; transition: none !important; }
 }
-
-/* 视频预览：底层封面图始终可见；真实视频画面就绪后才淡入覆盖。
-   视频解码失败时 data-ready 保持为 0，用户看到的是封面图而非浏览器错误图标。 */
-.mh-video-preview { opacity: 0; transition: opacity 300ms ease; }
-.mh-video-preview[data-ready="1"] { opacity: 1; }
-@media (prefers-reduced-motion: reduce) {
-  .mh-video-preview { transition: none; }
-}

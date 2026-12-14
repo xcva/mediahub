@@ -190,6 +190,15 @@ pub async fn delete_work(id: i64) -> ServerFnResult<bool> {
 }
 
 #[server(prefix = "/api")]
+pub async fn move_work(id: i64, up: bool) -> ServerFnResult<bool> {
+    let state = require_auth()?;
+    state
+        .db
+        .move_work(id, up)
+        .map_err(|e| ServerFnError::new(format!("调整排序失败: {e}")))
+}
+
+#[server(prefix = "/api")]
 pub async fn set_work_featured(id: i64, featured: bool) -> ServerFnResult<bool> {
     let state = require_auth()?;
     state
@@ -216,6 +225,16 @@ pub async fn bulk_set_category(ids: Vec<i64>, category: String) -> ServerFnResul
         .db
         .bulk_set_category(&ids, &category)
         .map_err(|e| ServerFnError::new(format!("批量设置分类失败: {e}")))?;
+    Ok(count)
+}
+
+#[server(prefix = "/api")]
+pub async fn bulk_set_series(ids: Vec<i64>, series: String) -> ServerFnResult<usize> {
+    let state = require_auth()?;
+    let count = state
+        .db
+        .bulk_set_series(&ids, &series)
+        .map_err(|e| ServerFnError::new(format!("批量设置视频系列失败: {e}")))?;
     Ok(count)
 }
 

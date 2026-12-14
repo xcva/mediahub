@@ -27,6 +27,7 @@ impl Database {
                 full_title TEXT NOT NULL DEFAULT '',
                 media_type TEXT NOT NULL CHECK(media_type IN ('video','photo')),
                 category TEXT NOT NULL DEFAULT '',
+                series TEXT NOT NULL DEFAULT '',
                 year TEXT NOT NULL DEFAULT '',
                 duration TEXT NOT NULL DEFAULT '',
                 specs TEXT NOT NULL DEFAULT '',
@@ -60,6 +61,11 @@ impl Database {
             "ALTER TABLE works ADD COLUMN images TEXT NOT NULL DEFAULT ''",
             [],
         );
+        // 兼容旧库：视频系列列
+        let _ = conn.execute(
+            "ALTER TABLE works ADD COLUMN series TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -79,9 +85,9 @@ impl Database {
     pub fn create_work(&self, w: &Work) -> SqlResult<i64> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO works(title,full_title,media_type,category,year,duration,specs,description,image,images,s3_key,featured,sort_order)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![w.title, w.full_title, w.media_type, w.category, w.year, w.duration, w.specs,
+            "INSERT INTO works(title,full_title,media_type,category,series,year,duration,specs,description,image,images,s3_key,featured,sort_order)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![w.title, w.full_title, w.media_type, w.category, w.series, w.year, w.duration, w.specs,
                     w.desc, w.image, w.images, w.s3_key, w.featured as i32, w.sort_order],
         )?;
         Ok(conn.last_insert_rowid())
@@ -94,9 +100,9 @@ impl Database {
         let mut created = 0usize;
         for w in works {
             tx.execute(
-                "INSERT INTO works(title,full_title,media_type,category,year,duration,specs,description,image,images,s3_key,featured,sort_order)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-                params![w.title, w.full_title, w.media_type, w.category, w.year, w.duration, w.specs,
+                "INSERT INTO works(title,full_title,media_type,category,series,year,duration,specs,description,image,images,s3_key,featured,sort_order)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![w.title, w.full_title, w.media_type, w.category, w.series, w.year, w.duration, w.specs,
                         w.desc, w.image, w.images, w.s3_key, w.featured as i32, w.sort_order],
             )?;
             created += 1;
@@ -108,10 +114,10 @@ impl Database {
     pub fn update_work(&self, w: &Work) -> SqlResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE works SET title=?2, full_title=?3, media_type=?4, category=?5, year=?6, duration=?7,
-                    specs=?8, description=?9, image=?10, images=?11, s3_key=?12, featured=?13, sort_order=?14
+            "UPDATE works SET title=?2, full_title=?3, media_type=?4, category=?5, series=?6, year=?7, duration=?8,
+                    specs=?9, description=?10, image=?11, images=?12, s3_key=?13, featured=?14, sort_order=?15
              WHERE id=?1",
-            params![w.id, w.title, w.full_title, w.media_type, w.category, w.year, w.duration, w.specs,
+            params![w.id, w.title, w.full_title, w.media_type, w.category, w.series, w.year, w.duration, w.specs,
                     w.desc, w.image, w.images, w.s3_key, w.featured as i32, w.sort_order],
         )?;
         Ok(())
@@ -162,6 +168,59 @@ impl Database {
         Ok(changed)
     }
 
+    /// 上移/下移一个作品，并把整张表的 sort_order 重新编号为 0..n。
+    /// 返回 false 表示已经在边界或作品不存在。
+    pub fn move_work(&self, id: i64, up: bool) -> SqlResult<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let rows: Vec<(i64, i32)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, sort_order FROM works ORDER BY sort_order ASC, id ASC")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<SqlResult<Vec<_>>>()?;
+            rows
+        };
+        let Some(pos) = rows.iter().position(|(wid, _)| *wid == id) else {
+            return Ok(false);
+        };
+        let target = if up {
+            pos.checked_sub(1)
+        } else if pos + 1 < rows.len() {
+            Some(pos + 1)
+        } else {
+            None
+        };
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        let mut ids: Vec<i64> = rows.iter().map(|(wid, _)| *wid).collect();
+        ids.swap(pos, target);
+        let tx = conn.transaction()?;
+        for (idx, wid) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE works SET sort_order=?2 WHERE id=?1",
+                params![wid, idx as i32],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// 批量设置视频系列，单事务提交，仅更新视频作品，返回实际影响行数。
+    pub fn bulk_set_series(&self, ids: &[i64], series: &str) -> SqlResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        for id in ids {
+            changed += tx.execute(
+                "UPDATE works SET series=?2 WHERE id=?1 AND media_type='video'",
+                params![id, series],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// 批量删除作品，单事务提交，返回实际删除行数。
     pub fn bulk_delete_works(&self, ids: &[i64]) -> SqlResult<usize> {
         let mut conn = self.conn.lock().unwrap();
@@ -192,6 +251,7 @@ impl Database {
             full_title: row.get::<_, String>("full_title").unwrap_or_default(),
             media_type: row.get("media_type")?,
             category: row.get("category")?,
+            series: row.get::<_, String>("series").unwrap_or_default(),
             year: row.get("year")?,
             duration: row.get("duration")?,
             specs: row.get("specs")?,
@@ -299,6 +359,7 @@ pub fn seed_if_empty(db: &Database) -> SqlResult<()> {
     for (i, s) in seeds.iter().enumerate() {
         db.create_work(&Work {
             id: 0, title: s.0.into(), full_title: s.1.into(), media_type: s.2.into(), category: s.3.into(),
+            series: String::new(),
             year: s.4.into(), duration: s.5.into(), specs: s.6.into(), desc: s.7.into(),
             image: s.8.into(), images: group_images(s.0, s.8),
             s3_key: s.9.into(), featured: true, sort_order: i as i32,

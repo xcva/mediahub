@@ -99,6 +99,8 @@ async fn main() {
         .expect("创建上传目录失败");
     // 单进程部署：启动时清理上次异常退出留下的分片，避免占满磁盘。
     upload_server::cleanup_stale_chunks(&cfg).await;
+    // 上传文件使用带时间戳的唯一文件名，内容不会原地变化，可以放心长缓存。
+    // 配合 ServeDir 的 Range 支持，视频二次播放/拖动进度条不再重复下载整段。
     let uploads = tower_http::services::ServeDir::new(cfg.upload_dir.clone());
     // 上传接口使用原始二进制 body（不再走 server function 的 JSON 参数），
     // 路由自身的 body limit 是 32 MB；普通 server function 仍保留 300 MB 上限。
@@ -106,6 +108,7 @@ async fn main() {
         .serve_dioxus_application(serve_cfg, App)
         .merge(upload_server::router())
         .nest_service("/uploads", uploads)
+        .layer(axum::middleware::from_fn(cache_headers))
         .layer(axum::extract::DefaultBodyLimit::max(300 * 1024 * 1024));
 
     // 子路径：把整个应用（含 API / 静态资源 / SSR）nest 到 BASE_PATH 下，
@@ -134,6 +137,64 @@ async fn main() {
         .await
         .expect("监听地址失败");
     axum::serve(listener, router).await.expect("服务异常退出");
+}
+
+/// 静态资源缓存策略：内容哈希过的 Dioxus bundle 可以永久缓存；
+/// 固定文件名的 CSS 必须回源验证，避免部署后样式不更新；
+/// 图片/字体/上传文件使用中长期缓存；HTML 与 API 永不缓存，保证后台设置即时生效。
+#[cfg(feature = "server")]
+async fn cache_headers(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    let mut res = next.run(req).await;
+    let is_html = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.starts_with("text/html"))
+        .unwrap_or(false);
+    let value = if path.contains("/api/") || path.ends_with("/api") {
+        Some("no-store")
+    } else if path.contains("/uploads/") {
+        // 上传文件名带时间戳，内容不会原地变化；Range 请求也走同一缓存策略。
+        Some("public, max-age=31536000, immutable")
+    } else if is_hashed_asset(&path) {
+        Some("public, max-age=31536000, immutable")
+    } else if path.ends_with("/assets/app.css")
+        || path.ends_with("/assets/fonts.css")
+        || path.ends_with(".css")
+    {
+        // 文件名固定，每次回源验证；未修改时 ServeDir 返回 304，几乎无开销。
+        Some("no-cache")
+    } else if path.contains("/assets/fonts/") {
+        Some("public, max-age=604800")
+    } else if path.contains("/assets/img/") {
+        Some("public, max-age=86400")
+    } else if is_html {
+        // 作品和联系方式随时会在后台修改，HTML 不缓存。
+        Some("no-store")
+    } else if path.ends_with(".js") || path.ends_with(".wasm") {
+        Some("no-cache")
+    } else {
+        None
+    };
+    if let Some(value) = value {
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static(value),
+        );
+    }
+    res
+}
+
+/// Dioxus 的 JS/WASM 文件名带 `-dxh<内容哈希>`，部署后内容变化会换文件名。
+#[cfg(feature = "server")]
+fn is_hashed_asset(path: &str) -> bool {
+    path.contains("/assets/")
+        && path.contains("-dxh")
+        && (path.ends_with(".js") || path.ends_with(".wasm"))
 }
 
 #[cfg(feature = "server")]

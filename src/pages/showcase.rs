@@ -81,45 +81,6 @@ pub fn Showcase() -> Element {
         );
     });
 
-    // 视频预览：降级 + 懒加载。
-    //  - 卡片视频 data-lazy=1：src 放在 data-src，进入视口才加载并播放，离开视口暂停，
-    //    首屏因此不会并发拉取/解码所有视频，显著减轻「上传多个视频后首页很慢」。
-    //  - 弹窗视频无 data-lazy：用户主动打开，立即播放。
-    //  - 解码失败一律隐藏 video、露出底层封面图，不显示浏览器错误图标。
-    // 只注册一次（window.__mhVideoReady），SSR 下 eval 为空操作。
-    use_effect(|| {
-        dioxus::document::eval(
-            "window.__mhVideoReady || (window.__mhVideoReady = 1, (function(){\
-             var SEL='video[data-video-preview]';\
-             function ok(v){ v.setAttribute('data-ready','1'); try{ v.play().catch(function(){}); }catch(e){} }\
-             function bad(v){ v.removeAttribute('data-ready'); v.style.display='none'; }\
-             function start(v){ if(v.__mhStarted) return; v.__mhStarted=1;\
-               var s=v.getAttribute('data-src'); if(s && !v.getAttribute('src')) v.setAttribute('src', s); }\
-             var io = window.IntersectionObserver ? new IntersectionObserver(function(es){\
-               es.forEach(function(e){ var v=e.target;\
-                 if(e.isIntersecting){ start(v); ok(v); }\
-                 else { try{ v.pause(); }catch(err){} } });\
-             }, {rootMargin:'200px'}) : null;\
-             function bind(v){ if(v.__mhBound) return; v.__mhBound=1;\
-               v.addEventListener('loadeddata', function(){ ok(v); });\
-               v.addEventListener('canplay', function(){ ok(v); });\
-               v.addEventListener('playing', function(){ ok(v); });\
-               v.addEventListener('error', function(){ bad(v); });\
-               if(v.getAttribute('data-lazy')==='1'){ if(io) io.observe(v); else start(v); }\
-               else { start(v); if(v.error) bad(v); } }\
-             function scan(root){ if(n_select(root)) bind(root);\
-               (root.querySelectorAll?root.querySelectorAll(SEL):[]).forEach(bind); }\
-             function n_select(r){ return r.matches&&r.matches(SEL); }\
-             document.addEventListener('loadeddata', function(e){ if(e.target.matches&&e.target.matches(SEL)) ok(e.target); }, true);\
-             document.addEventListener('error', function(e){ if(e.target.matches&&e.target.matches(SEL)) bad(e.target); }, true);\
-             new MutationObserver(function(ms){ ms.forEach(function(m){ m.addedNodes.forEach(function(n){\
-               if(n.nodeType!==1) return; if(n.matches&&n.matches(SEL)) bind(n); scan(n); }); }); })\
-               .observe(document.body, {childList:true, subtree:true});\
-             scan(document);\
-             })());",
-        );
-    });
-
     // 照片组左右切换时重放滑动动画。
     use_effect(move || {
         let _ = photo_index();
@@ -149,15 +110,32 @@ pub fn Showcase() -> Element {
     let cfg = cfg();
     let works = works();
     let columns = cfg.get("columns").cloned().unwrap_or_else(|| "4".into());
-    let grid_cols = if columns == "3" { "lg:grid-cols-3" } else { "lg:grid-cols-4" };
+    let grid_cols = match columns.as_str() {
+        "2" => "lg:grid-cols-2",
+        "3" => "lg:grid-cols-3",
+        _ => "lg:grid-cols-4",
+    };
     let show_videos = cfg.get("show_videos").map(|v| v != "0").unwrap_or(true);
     let show_photos = cfg.get("show_photos").map(|v| v != "0").unwrap_or(true);
+    let minimal = cfg.get("minimal_cards").map(|v| v != "0").unwrap_or(true);
 
     let display_name = cfg.get("display_name").cloned().unwrap_or_else(|| "YourName".into());
     let title = cfg.get("title").cloned().unwrap_or_else(|| "摄影 / 摄像师 · 10年以上经验".into());
     let phone = cfg.get("phone").cloned().unwrap_or_default();
     let wechat = cfg.get("wechat").cloned().unwrap_or_default();
     let email = cfg.get("email").cloned().unwrap_or_default();
+    // 页脚只拼接非空项：留空的联系方式不再留下「邮箱：」这样的空标签。
+    let mut contact_parts: Vec<String> = Vec::new();
+    if !phone.trim().is_empty() {
+        contact_parts.push(format!("手机：{}", phone.trim()));
+    }
+    if !wechat.trim().is_empty() {
+        contact_parts.push(format!("微信：{}", wechat.trim()));
+    }
+    if !email.trim().is_empty() {
+        contact_parts.push(format!("邮箱：{}", email.trim()));
+    }
+    let contact_line = contact_parts.join(" · ");
     let avatar = cfg.get("avatar").cloned().unwrap_or_else(|| "assets/img/avatar.jpg".into());
 
     // 浏览器标签 favicon 跟随后台头像：SSR 使用模板里的默认头像，
@@ -215,8 +193,10 @@ pub fn Showcase() -> Element {
                     Section {
                         id: "section-videos", index: "01 / MOTION", heading: "视频作品",
                         grid_cols: grid_cols,
+                        minimal: minimal,
                         tone: BadgeTone::Primary,
                         works: videos.clone(),
+                        series: group_videos(&videos),
                         on_open: move |w: Work| {
                             photo_index.set(0);
                             lightbox.set(true); // 视频单媒体，直接放大
@@ -228,8 +208,10 @@ pub fn Showcase() -> Element {
                     Section {
                         id: "section-photos", index: "02 / STILLS", heading: "平面摄影",
                         grid_cols: grid_cols,
+                        minimal: minimal,
                         tone: BadgeTone::Secondary,
                         works: photos.clone(),
+                        series: vec![],
                         on_open: move |w: Work| {
                             photo_index.set(0);
                             // 多图先展示缩略图墙，单图直接放大。
@@ -245,9 +227,11 @@ pub fn Showcase() -> Element {
 
             footer { class: "w-full border-t border-light-outline-variant/60 bg-light-surface-container-low/60",
                 div { class: "w-full max-w-7xl mx-auto px-gutter-md sm:px-gutter-lg py-gutter-md flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-sm",
-                    p { class: "font-body text-body-md text-light-on-surface-variant", "{display_name} · 作品集" }
-                    p { class: "font-label text-label-sm text-light-on-surface-variant tabular-nums break-words",
-                        "手机：{phone} · 微信：{wechat} · 邮箱：{email}"
+                    p { class: "font-body text-body-md text-light-on-surface-variant shrink-0", "{display_name} · 作品集" }
+                    if !contact_line.is_empty() {
+                        p { class: "min-w-0 font-label text-label-sm text-light-on-surface-variant tabular-nums break-all sm:text-right",
+                            "{contact_line}"
+                        }
                     }
                 }
             }
@@ -260,26 +244,8 @@ pub fn Showcase() -> Element {
                 onclick: move |_| selected.set(None),
                 div {
                     class: "relative w-full max-w-4xl max-h-[90vh] overflow-y-auto bg-transparent mh-modal-in",
-                    "data-preview-panel": "1",
                     onclick: move |e: Event<MouseData>| e.stop_propagation(),
 
-                    // 放大视图时才提供全屏按钮
-                    if lightbox() {
-                        button {
-                            r#type: "button",
-                            class: "absolute left-gutter-xs sm:left-gutter-sm top-gutter-xs sm:top-gutter-sm z-10 inline-flex items-center justify-center gap-1 px-gutter-xs sm:px-gutter-sm py-0.5 sm:py-gutter-xs text-white/90 hover:text-white drop-shadow-md transition-colors duration-state-change font-label text-label-sm",
-                            "aria-label": "全屏预览",
-                            onclick: move |_| {
-                                let _ = dioxus::document::eval(
-                                    "(()=>{const el=document.querySelector('[data-preview-panel]'); \
-                                     if(!el)return; \
-                                     if(document.fullscreenElement){document.exitFullscreen();} \
-                                     else if(el.requestFullscreen){el.requestFullscreen();}})()",
-                                );
-                            },
-                            "全屏"
-                        }
-                    }
                     // 关闭按钮（两种视图都有）；多图缩略图墙时关闭整个预览。
                     button {
                         r#type: "button",
@@ -325,20 +291,9 @@ pub fn Showcase() -> Element {
                         }
                     } else {
                         // ===== 放大视图 =====
-                        // 多图时提供「返回缩略图」按钮
-                        if w.media_type == "photo" && total > 1 {
-                            button {
-                                r#type: "button",
-                                class: "absolute left-gutter-xs sm:left-20 top-gutter-xs sm:top-gutter-sm z-10 inline-flex items-center justify-center gap-1 px-gutter-xs sm:px-gutter-sm py-0.5 sm:py-gutter-xs text-white/90 hover:text-white drop-shadow-md transition-colors duration-state-change font-label text-label-sm",
-                                "aria-label": "返回缩略图",
-                                onclick: move |_| lightbox.set(false),
-                                "‹ 全部"
-                            }
-                        }
                         div { class: "relative w-full aspect-video flex items-center justify-center overflow-hidden", "data-photo-frame": "1",
                             if w.media_type == "video" {
                                 video {
-                                    "data-video-preview": "1",
                                     src: asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key }),
                                     poster: asset(&w.image),
                                     controls: true,
@@ -378,21 +333,61 @@ pub fn Showcase() -> Element {
         }
     }
 }
+/// 按系列给视频分组：空系列统一归到「其他视频」并排在最后。
+fn group_videos(videos: &[Work]) -> Vec<(String, Vec<Work>)> {
+    let mut groups: Vec<(String, Vec<Work>)> = Vec::new();
+    for w in videos {
+        let series = w.series.trim();
+        let key = if series.is_empty() { "其他视频" } else { series };
+        if let Some((_, items)) = groups.iter_mut().find(|(name, _)| name == key) {
+            items.push(w.clone());
+        } else {
+            groups.push((key.to_string(), vec![w.clone()]));
+        }
+    }
+    // 「其他视频」固定排最后，其余系列保持作品排序中的首次出现顺序。
+    groups.sort_by_key(|(name, _)| name == "其他视频");
+    groups
+}
+
 #[component]
 fn Section(
     id: &'static str,
     index: &'static str,
     heading: &'static str,
     grid_cols: &'static str,
+    minimal: bool,
     tone: BadgeTone,
     works: Vec<Work>,
+    series: Vec<(String, Vec<Work>)>,
     on_open: EventHandler<Work>,
 ) -> Element {
     let mut offset = use_signal(|| 0usize);
     let mut slide_dir = use_signal(|| "next");
-    let total = works.len();
+    let mut active_series = use_signal(|| "全部".to_string());
+    let has_series = series.len() > 1;
+    let active_name = active_series();
+    let shown: Vec<Work> = if !has_series || active_name == "全部" {
+        works.clone()
+    } else {
+        series
+            .iter()
+            .find(|(name, _)| name == &active_name)
+            .map(|(_, items)| items.clone())
+            .unwrap_or_else(|| works.clone())
+    };
+    let total = shown.len();
     let max_offset = total.saturating_sub(4);
-    let visible: Vec<Work> = works.into_iter().skip(offset()).take(4).collect();
+    // 切换系列后旧偏移可能越界；这里统一夹紧，避免出现空白网格。
+    let offset_now = offset().min(max_offset);
+    let visible: Vec<Work> = shown.iter().skip(offset_now).take(4).cloned().collect();
+    let tab_class = |on: bool| {
+        if on {
+            "px-gutter-sm py-0.5 rounded-full bg-light-primary text-light-on-primary font-label text-label-sm transition-colors duration-state-change"
+        } else {
+            "px-gutter-sm py-0.5 rounded-full border border-light-outline-variant text-light-on-surface-variant hover:text-light-primary font-label text-label-sm transition-colors duration-state-change"
+        }
+    };
     let index_class = if tone == BadgeTone::Primary {
         "font-label text-label-sm text-light-primary tabular-nums"
     } else {
@@ -413,9 +408,38 @@ fn Section(
 
     rsx! {
         section { id: id, class: "mh-cv flex flex-col gap-gutter-md",
-            div { class: "flex items-baseline gap-gutter-sm pb-gutter-sm border-b border-light-outline-variant/60",
-                span { class: index_class, "{index}" }
-                h2 { class: "font-headline text-headline-md text-light-on-surface", "{heading}" }
+            div { class: "flex flex-col gap-gutter-sm pb-gutter-sm border-b border-light-outline-variant/60",
+                div { class: "flex items-baseline gap-gutter-sm",
+                    span { class: index_class, "{index}" }
+                    h2 { class: "font-headline text-headline-md text-light-on-surface", "{heading}" }
+                }
+                if has_series {
+                    div { class: "flex flex-wrap items-center gap-gutter-xs", role: "tablist", "aria-label": "视频系列",
+                        button {
+                            r#type: "button",
+                            role: "tab",
+                            "aria-selected": active_name == "全部",
+                            class: tab_class(active_name == "全部"),
+                            onclick: move |_| { offset.set(0); active_series.set("全部".into()); },
+                            "全部"
+                            span { class: "ml-1 tabular-nums opacity-60", "{works.len()}" }
+                        }
+                        for (name, items) in series.iter() {
+                            button {
+                                r#type: "button",
+                                role: "tab",
+                                "aria-selected": active_name == *name,
+                                class: tab_class(active_name == *name),
+                                onclick: {
+                                    let name = name.clone();
+                                    move |_| { offset.set(0); active_series.set(name.clone()); }
+                                },
+                                "{name}"
+                                span { class: "ml-1 tabular-nums opacity-60", "{items.len()}" }
+                            }
+                        }
+                    }
+                }
             }
             div { class: "relative px-6 sm:px-10",
                 div { class: "grid grid-cols-2 {grid_cols} gap-gutter-sm sm:gap-gutter-lg items-stretch", "data-carousel-grid": id,
@@ -425,7 +449,7 @@ fn Section(
                         onclick: move |_| on_open.call(w.clone()),
                         if w.media_type == "video" {
                             div { class: "relative aspect-video rounded-md bg-light-surface-container overflow-hidden shadow-sm group-hover:shadow-md transition-shadow duration-surface-enter",
-                                // 封面图打底：视频一旦加载失败，JS 移除 <video> 后仍能正确显示预览。
+                                // 卡片只显示封面，不加载也不播放视频；点击后才在预览弹窗里播放。
                                 img {
                                     src: asset(&w.image),
                                     alt: "{w.title}",
@@ -433,20 +457,12 @@ fn Section(
                                     decoding: "async",
                                     class: "absolute inset-0 w-full h-full object-cover mh-card-img group-hover:scale-105 transition-transform duration-surface-enter",
                                 }
-                                // 真实视频画面：懒加载（进入视口才加载 src 并播放，离开视口暂停），
-                                // 首屏只加载可见卡片，避免多个视频并发拉取/解码拖慢页面。
-                                video {
-                                    "data-video-preview": "1",
-                                    "data-lazy": "1",
-                                    "data-src": asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key }),
-                                    poster: asset(&w.image),
-                                    muted: true,
-                                    loop: true,
-                                    playsinline: true,
-                                    preload: "none",
-                                    class: "absolute inset-0 w-full h-full object-cover mh-video-preview",
-                                }
                                 div { class: "absolute inset-0 bg-gradient-to-t from-light-on-background/45 via-transparent to-transparent pointer-events-none" }
+                                if !w.series.trim().is_empty() {
+                                    span { class: "absolute left-gutter-xs top-gutter-xs z-10 px-gutter-xs py-0.5 rounded bg-light-on-background/65 backdrop-blur-sm text-light-surface-container-lowest font-label text-label-sm pointer-events-none",
+                                        "{w.series}"
+                                    }
+                                }
                                 div { class: "absolute inset-0 flex items-center justify-center",
                                     span { class: "w-11 h-11 rounded-full bg-light-on-background/45 backdrop-blur-sm border border-light-surface-container-lowest/40 text-light-surface-container-lowest inline-flex items-center justify-center group-hover:bg-light-primary group-hover:border-light-primary group-hover:scale-105 transition-all duration-state-change",
                                         {icon(Icon::Play, "w-6 h-6")}
@@ -467,25 +483,27 @@ fn Section(
                             }
                         }
                         h3 { class: "font-title text-label-lg sm:text-title-md text-light-on-surface group-hover:text-light-primary transition-colors duration-state-change", "{w.title}" }
-                        p { class: "font-body text-label-sm sm:text-body-md text-light-on-surface-variant", "{w.specs} · {w.year}" }
+                        if !minimal {
+                            p { class: "font-body text-label-sm sm:text-body-md text-light-on-surface-variant", "{w.specs} · {w.year}" }
+                        }
                     }
                 }
             }
-            if offset() > 0 {
+            if offset_now > 0 {
                 button {
                     r#type: "button",
                     class: "absolute left-0 top-8 sm:top-1/3 -translate-y-1/2 z-10 w-8 sm:w-6 py-2 sm:py-0 text-center text-3xl sm:text-4xl leading-none select-none text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change",
                     "aria-label": "向左查看",
-                    onclick: move |_| { slide_dir.set("prev"); offset.set(offset().saturating_sub(1)); },
+                    onclick: move |_| { slide_dir.set("prev"); offset.set(offset_now.saturating_sub(1)); },
                     "‹"
                 }
             }
-            if offset() < max_offset {
+            if offset_now < max_offset {
                 button {
                     r#type: "button",
                     class: "absolute right-0 top-8 sm:top-1/3 -translate-y-1/2 z-10 w-8 sm:w-6 py-2 sm:py-0 text-center text-3xl sm:text-4xl leading-none select-none text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change",
                     "aria-label": "向右查看更多",
-                    onclick: move |_| { slide_dir.set("next"); offset.set((offset() + 1).min(max_offset)); },
+                    onclick: move |_| { slide_dir.set("next"); offset.set((offset_now + 1).min(max_offset)); },
                     "›"
                 }
             }

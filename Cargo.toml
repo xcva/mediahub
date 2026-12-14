@@ -30,9 +30,15 @@ chrono = { version = "0.4", optional = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { version = "0.3", features = [
     "Blob",
+    "CanvasRenderingContext2d",
+    "Document",
     "Event",
     "File",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "HtmlImageElement",
     "ProgressEvent",
+    "Url",
     "XmlHttpRequest",
     "XmlHttpRequestEventTarget",
     "XmlHttpRequestUpload",
