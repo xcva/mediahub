@@ -190,6 +190,16 @@ pub async fn bulk_set_featured(ids: Vec<i64>, featured: bool) -> ServerFnResult<
 }
 
 #[server(prefix = "/api")]
+pub async fn bulk_set_category(ids: Vec<i64>, category: String) -> ServerFnResult<usize> {
+    let state = require_auth()?;
+    let count = state
+        .db
+        .bulk_set_category(&ids, &category)
+        .map_err(|e| ServerFnError::new(format!("批量设置分类失败: {e}")))?;
+    Ok(count)
+}
+
+#[server(prefix = "/api")]
 pub async fn bulk_delete_works(ids: Vec<i64>) -> ServerFnResult<usize> {
     let state = require_auth()?;
     let count = state

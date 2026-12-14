@@ -79,8 +79,11 @@ pub fn Showcase() -> Element {
         );
     });
 
-    // 视频预览降级：解码成功才淡入真实画面；加载失败则隐藏 video 露出底层封面图。
-    // 用捕获阶段的全局监听 + MutationObserver，覆盖轮播/弹窗动态重建的节点。
+    // 视频预览：降级 + 懒加载。
+    //  - 卡片视频 data-lazy=1：src 放在 data-src，进入视口才加载并播放，离开视口暂停，
+    //    首屏因此不会并发拉取/解码所有视频，显著减轻「上传多个视频后首页很慢」。
+    //  - 弹窗视频无 data-lazy：用户主动打开，立即播放。
+    //  - 解码失败一律隐藏 video、露出底层封面图，不显示浏览器错误图标。
     // 只注册一次（window.__mhVideoReady），SSR 下 eval 为空操作。
     use_effect(|| {
         dioxus::document::eval(
@@ -88,12 +91,20 @@ pub fn Showcase() -> Element {
              var SEL='video[data-video-preview]';\
              function ok(v){ v.setAttribute('data-ready','1'); try{ v.play().catch(function(){}); }catch(e){} }\
              function bad(v){ v.removeAttribute('data-ready'); v.style.display='none'; }\
+             function start(v){ if(v.__mhStarted) return; v.__mhStarted=1;\
+               var s=v.getAttribute('data-src'); if(s && !v.getAttribute('src')) v.setAttribute('src', s); }\
+             var io = window.IntersectionObserver ? new IntersectionObserver(function(es){\
+               es.forEach(function(e){ var v=e.target;\
+                 if(e.isIntersecting){ start(v); ok(v); }\
+                 else { try{ v.pause(); }catch(err){} } });\
+             }, {rootMargin:'200px'}) : null;\
              function bind(v){ if(v.__mhBound) return; v.__mhBound=1;\
                v.addEventListener('loadeddata', function(){ ok(v); });\
                v.addEventListener('canplay', function(){ ok(v); });\
                v.addEventListener('playing', function(){ ok(v); });\
                v.addEventListener('error', function(){ bad(v); });\
-               if(v.error){ bad(v); } else if(v.readyState>=2){ ok(v); } }\
+               if(v.getAttribute('data-lazy')==='1'){ if(io) io.observe(v); else start(v); }\
+               else { start(v); if(v.error) bad(v); } }\
              function scan(root){ if(n_select(root)) bind(root);\
                (root.querySelectorAll?root.querySelectorAll(SEL):[]).forEach(bind); }\
              function n_select(r){ return r.matches&&r.matches(SEL); }\
@@ -366,16 +377,17 @@ fn Section(
                                     decoding: "async",
                                     class: "absolute inset-0 w-full h-full object-cover mh-card-img group-hover:scale-105 transition-transform duration-surface-enter",
                                 }
-                                // 真实视频画面：静音自动循环，仅播放成功才淡入覆盖封面。
+                                // 真实视频画面：懒加载（进入视口才加载 src 并播放，离开视口暂停），
+                                // 首屏只加载可见卡片，避免多个视频并发拉取/解码拖慢页面。
                                 video {
                                     "data-video-preview": "1",
-                                    src: asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key }),
+                                    "data-lazy": "1",
+                                    "data-src": asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key }),
                                     poster: asset(&w.image),
                                     muted: true,
                                     loop: true,
-                                    autoplay: true,
                                     playsinline: true,
-                                    preload: "metadata",
+                                    preload: "none",
                                     class: "absolute inset-0 w-full h-full object-cover mh-video-preview",
                                 }
                                 div { class: "absolute inset-0 bg-gradient-to-t from-light-on-background/45 via-transparent to-transparent pointer-events-none" }

@@ -147,6 +147,21 @@ impl Database {
         Ok(changed)
     }
 
+    /// 批量设置分类标签，单事务提交，返回实际影响行数。
+    pub fn bulk_set_category(&self, ids: &[i64], category: &str) -> SqlResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        for id in ids {
+            changed += tx.execute(
+                "UPDATE works SET category=?2 WHERE id=?1",
+                params![id, category],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// 批量删除作品，单事务提交，返回实际删除行数。
     pub fn bulk_delete_works(&self, ids: &[i64]) -> SqlResult<usize> {
         let mut conn = self.conn.lock().unwrap();
