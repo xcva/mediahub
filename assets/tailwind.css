@@ -36,3 +36,11 @@ html { -webkit-font-smoothing: antialiased; }
 @media (prefers-reduced-motion: reduce) {
   .mh-modal-in, .mh-slide-next, .mh-slide-prev { animation: none; }
 }
+
+/* 长列表按区块延迟渲染，降低首屏布局成本 */
+.mh-cv { content-visibility: auto; contain-intrinsic-size: auto 520px; }
+
+/* 触屏设备不做 hover 缩放，避免移动端额外的合成与重绘 */
+@media (hover: none) {
+  .mh-card-img { transform: none !important; transition: none !important; }
+}

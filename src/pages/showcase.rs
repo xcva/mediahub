@@ -3,7 +3,6 @@ use crate::api::{list_works, public_settings};
 use crate::components::{icon, BadgeTone, Icon};
 use crate::models::Work;
 use dioxus::prelude::*;
-use std::collections::HashMap;
 
 /// 把原始 base path 规范化为 `/xxx` 或空串。
 fn normalize(raw: &str) -> String {
@@ -52,8 +51,8 @@ pub fn asset(path: &str) -> String {
 
 #[component]
 pub fn Showcase() -> Element {
-    let works = use_server_future(|| list_works(true))?;
-    let settings = use_server_future(|| public_settings())?;
+    let works_future = use_server_future(|| list_works(true))?;
+    let settings_future = use_server_future(|| public_settings())?;
     let mut selected = use_signal(|| None::<Work>);
     let mut playing = use_signal(|| true);
     let mut photo_index = use_signal(|| 0usize);
@@ -81,11 +80,22 @@ pub fn Showcase() -> Element {
         let _ = dioxus::document::eval(&js);
     });
 
-    let works: Vec<Work> = works().and_then(|r| r.as_ref().ok().cloned()).unwrap_or_default();
-    let cfg: HashMap<String, String> = settings()
-        .and_then(|r| r.as_ref().ok().cloned())
-        .unwrap_or_default();
+    // memo 化派生数据：服务端结果不变时避免每次交互（弹窗、轮播、切换）
+    // 都重复 clone 整个作品列表与设置表。
+    let works = use_memo(move || {
+        works_future()
+            .and_then(|r| r.as_ref().ok().cloned())
+            .unwrap_or_default()
+    });
+    let cfg = use_memo(move || {
+        settings_future()
+            .and_then(|r| r.as_ref().ok().cloned())
+            .unwrap_or_default()
+    });
 
+    // 每次渲染只从 memo 取一次快照，避免多处重复 clone。
+    let cfg = cfg();
+    let works = works();
     let columns = cfg.get("columns").cloned().unwrap_or_else(|| "4".into());
     let grid_cols = if columns == "3" { "lg:grid-cols-3" } else { "lg:grid-cols-4" };
     let show_videos = cfg.get("show_videos").map(|v| v != "0").unwrap_or(true);
@@ -98,8 +108,22 @@ pub fn Showcase() -> Element {
     let email = cfg.get("email").cloned().unwrap_or_default();
     let avatar = cfg.get("avatar").cloned().unwrap_or_else(|| "assets/img/avatar.jpg".into());
 
-    let videos: Vec<&Work> = works.iter().filter(|w| w.media_type == "video").collect();
-    let photos: Vec<&Work> = works.iter().filter(|w| w.media_type == "photo").collect();
+    // 浏览器标签 favicon 跟随后台头像：SSR 使用模板里的默认头像，
+    // 客户端拿到设置后即时改写 <link rel="icon">，无需刷新。
+    let favicon = asset(&avatar);
+    use_effect(move || {
+        let url = favicon.clone();
+        let js = format!(
+            "(()=>{{let u={:?};let l=document.getElementById('mh-favicon');\
+             if(l){{l.href=u;}}else{{l=document.createElement('link');l.id='mh-favicon';\
+             l.rel='icon';l.href=u;document.head.appendChild(l);}}}})()",
+            url
+        );
+        let _ = dioxus::document::eval(&js);
+    });
+
+    let videos: Vec<Work> = works.iter().filter(|w| w.media_type == "video").cloned().collect();
+    let photos: Vec<Work> = works.iter().filter(|w| w.media_type == "photo").cloned().collect();
 
     // 弹窗数据与图片切换下标必须在 rsx! 之外算好（RSX 条件分支内不能写 let）。
     let modal = selected().map(|w| {
@@ -117,7 +141,7 @@ pub fn Showcase() -> Element {
         document::Title { "{page_title}" }
         div { class: "min-h-screen w-full flex flex-col justify-between bg-light-surface text-light-on-surface font-body antialiased",
             // Header
-            header { class: "w-full bg-light-surface/90 backdrop-blur-md border-b border-light-outline-variant/60 sticky top-0 z-30",
+            header { class: "w-full bg-light-surface/95 backdrop-blur-sm sm:bg-light-surface/90 sm:backdrop-blur-md border-b border-light-outline-variant/60 sticky top-0 z-30",
                 div { class: "w-full max-w-7xl mx-auto px-gutter-md sm:px-gutter-lg min-h-16 py-gutter-sm sm:py-0 flex flex-wrap sm:flex-nowrap items-center justify-between gap-gutter-sm sm:gap-gutter-lg",
                     div { class: "flex items-center gap-gutter-sm sm:gap-gutter-md min-w-0",
                         div { class: "w-8 h-8 sm:w-9 sm:h-9 rounded-full overflow-hidden border border-light-outline-variant shrink-0 bg-light-surface-container",
@@ -128,7 +152,7 @@ pub fn Showcase() -> Element {
                             span { class: "hidden md:inline font-label text-label-sm text-light-on-surface-variant", "{title}" }
                         }
                     }
-                    nav { class: "flex items-center gap-gutter-md sm:gap-gutter-lg", "aria-label": "页面导航",
+                    nav { class: "flex items-center gap-gutter-sm sm:gap-gutter-lg min-w-0 overflow-x-auto", "aria-label": "页面导航",
                         a { href: "#section-videos", class: "font-label text-label-sm text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change whitespace-nowrap", "01 · 视频" }
                         a { href: "#section-photos", class: "font-label text-label-sm text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change whitespace-nowrap", "02 · 摄影" }
                         a { href: asset("admin"), class: "font-label text-label-sm text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change whitespace-nowrap", "后台设置" }
@@ -142,7 +166,7 @@ pub fn Showcase() -> Element {
                         id: "section-videos", index: "01 / MOTION", heading: "视频作品",
                         grid_cols: grid_cols,
                         tone: BadgeTone::Primary,
-                        works: videos.iter().map(|w| (*w).clone()).collect(),
+                        works: videos.clone(),
                         on_open: move |w: Work| {
                             photo_index.set(0);
                             selected.set(Some(w));
@@ -154,7 +178,7 @@ pub fn Showcase() -> Element {
                         id: "section-photos", index: "02 / STILLS", heading: "平面摄影",
                         grid_cols: grid_cols,
                         tone: BadgeTone::Secondary,
-                        works: photos.iter().map(|w| (*w).clone()).collect(),
+                        works: photos.clone(),
                         on_open: move |w: Work| {
                             photo_index.set(0);
                             selected.set(Some(w));
@@ -169,7 +193,7 @@ pub fn Showcase() -> Element {
             footer { class: "w-full border-t border-light-outline-variant/60 bg-light-surface-container-low/60",
                 div { class: "w-full max-w-7xl mx-auto px-gutter-md sm:px-gutter-lg py-gutter-md flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-sm",
                     p { class: "font-body text-body-md text-light-on-surface-variant", "{display_name} · 作品集" }
-                    p { class: "font-label text-label-sm text-light-on-surface-variant tabular-nums",
+                    p { class: "font-label text-label-sm text-light-on-surface-variant tabular-nums break-words",
                         "手机：{phone} · 微信：{wechat} · 邮箱：{email}"
                     }
                 }
@@ -179,7 +203,7 @@ pub fn Showcase() -> Element {
         // 详情弹窗：只保留媒体本身（视频播放器 / 照片组切换），不显示任何介绍文字
         if let Some((w, total, idx, current)) = modal {
             div {
-                class: "fixed inset-0 z-50 flex items-center justify-center p-gutter-sm sm:p-gutter-lg bg-black/30 backdrop-blur-md",
+                class: "fixed inset-0 z-50 flex items-center justify-center p-gutter-sm sm:p-gutter-lg bg-black/30 backdrop-blur-sm sm:backdrop-blur-md",
                 onclick: move |_| selected.set(None),
                 div {
                     class: "relative w-full max-w-4xl max-h-[90vh] overflow-y-auto bg-transparent mh-modal-in",
@@ -285,12 +309,12 @@ fn Section(
     });
 
     rsx! {
-        section { id: id, class: "flex flex-col gap-gutter-md",
+        section { id: id, class: "mh-cv flex flex-col gap-gutter-md",
             div { class: "flex items-baseline gap-gutter-sm pb-gutter-sm border-b border-light-outline-variant/60",
                 span { class: index_class, "{index}" }
                 h2 { class: "font-headline text-headline-md text-light-on-surface", "{heading}" }
             }
-            div { class: "relative px-10 sm:px-10",
+            div { class: "relative px-6 sm:px-10",
                 div { class: "grid grid-cols-2 {grid_cols} gap-gutter-sm sm:gap-gutter-lg items-stretch", "data-carousel-grid": id,
                     for w in visible {
                     article {
@@ -298,7 +322,7 @@ fn Section(
                         onclick: move |_| on_open.call(w.clone()),
                         if w.media_type == "video" {
                             div { class: "relative aspect-video rounded-md bg-light-surface-container overflow-hidden shadow-sm group-hover:shadow-md transition-shadow duration-surface-enter",
-                                img { src: asset(&w.image), alt: "{w.title}", class: "w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter" }
+                                img { src: asset(&w.image), alt: "{w.title}", loading: "lazy", decoding: "async", class: "mh-card-img w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter" }
                                 div { class: "absolute inset-0 bg-gradient-to-t from-light-on-background/45 via-transparent to-transparent" }
                                 div { class: "absolute inset-0 flex items-center justify-center",
                                     span { class: "w-11 h-11 rounded-full bg-light-on-background/45 backdrop-blur-sm border border-light-surface-container-lowest/40 text-light-surface-container-lowest inline-flex items-center justify-center group-hover:bg-light-primary group-hover:border-light-primary group-hover:scale-105 transition-all duration-state-change",
@@ -311,7 +335,7 @@ fn Section(
                             }
                         } else {
                             div { class: "aspect-[16/10] rounded-md bg-light-surface-container overflow-hidden shadow-sm group-hover:shadow-md transition-shadow duration-surface-enter",
-                                img { src: asset(&w.image), alt: "{w.title}", class: "w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter" }
+                                img { src: asset(&w.image), alt: "{w.title}", loading: "lazy", decoding: "async", class: "mh-card-img w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter" }
                             }
                         }
                         div { class: "flex items-baseline justify-between gap-gutter-sm",
@@ -325,7 +349,7 @@ fn Section(
             if offset() > 0 {
                 button {
                     r#type: "button",
-                    class: "absolute left-0 top-10 sm:top-1/3 -translate-y-1/2 z-10 w-10 sm:w-6 py-2 sm:py-0 text-center text-4xl leading-none select-none text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change",
+                    class: "absolute left-0 top-8 sm:top-1/3 -translate-y-1/2 z-10 w-8 sm:w-6 py-2 sm:py-0 text-center text-3xl sm:text-4xl leading-none select-none text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change",
                     "aria-label": "向左查看",
                     onclick: move |_| { slide_dir.set("prev"); offset.set(offset().saturating_sub(1)); },
                     "‹"
@@ -334,7 +358,7 @@ fn Section(
             if offset() < max_offset {
                 button {
                     r#type: "button",
-                    class: "absolute right-0 top-10 sm:top-1/3 -translate-y-1/2 z-10 w-10 sm:w-6 py-2 sm:py-0 text-center text-4xl leading-none select-none text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change",
+                    class: "absolute right-0 top-8 sm:top-1/3 -translate-y-1/2 z-10 w-8 sm:w-6 py-2 sm:py-0 text-center text-3xl sm:text-4xl leading-none select-none text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change",
                     "aria-label": "向右查看更多",
                     onclick: move |_| { slide_dir.set("next"); offset.set((offset() + 1).min(max_offset)); },
                     "›"

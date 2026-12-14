@@ -107,14 +107,16 @@
 - **D1**：本地环境无 Docker（`docker` 命令不存在），`Dockerfile` 的多阶段构建（含 `cargo install dioxus-cli`）未按真实容器流程验证。已验证的是等价的本地命令链：dx build（web/release）→ cargo build（server/release）→ prepare-assets.py → 二进制运行与 HTTP 冒烟测试。
 - **D2**：已用真实 Chromium 完成根路径与二级路径两套端到端验证（详见上方状态表）。验证过程中发现并修复了 3 个二级路径专属问题：
   1. `scripts/prepare-assets.py` 只重写了 `index.html` 的 `/./` 资源路径，没有重写 JS 中的 `module_or_path:"/./assets/...wasm"`，导致 WASM 从站点根路径 404。现已递归重写所有 `.js`。
-  2. Dioxus 0.7 在 release 构建时把 `DIOXUS_ASSET_ROOT` 编译进二进制；原先仅靠运行时 `BASE_PATH` 注入对 release 无效，造成 SSR 图片/链接、server function、Router 前缀全部跑在根路径。现改为构建期注入（`Dockerfile` 的 `ARG BASE_PATH`），并且根路径部署必须让该变量**未设置**而非空串（空串会被当成 `"/"` 前缀导致路由 404）。
+  2. Dioxus 0.7 在 release 构建时把 `DIOXUS_ASSET_ROOT` 编译进二进制，原先仅靠运行时 `BASE_PATH` 注入对 release 无效。现改为 A+B 方案：客户端从 `<meta name="DIOXUS_ASSET_ROOT">` 运行时读取前缀，容器 `entrypoint.sh` 启动时按 `BASE_PATH` 重写静态资源模板。构建镜像无需传路径参数，改配置后 `up -d` 即可生效。
   3. Dioxus 0.7 的 `LaunchBuilder` 在有 base_path 时会二次调用 `set_server_url`，先产生相对 URL 解析失败、后产生 `OnceLock` 重复设置 panic。客户端改为直接调用 `dioxus::web::launch::launch_cfg` 并自行设置带二级路径的 server URL（占位 origin，wasm fetch 只用 path）。
+  4. 子路径下 router 会把完整 pathname 拿去匹配路由表导致 404。现通过 `provide_fullstack_history_context` 注入带 prefix 的历史解决。**关键约束**：SSR 与 wasm 必须在 `App()` 同一位置、同样次数调用该注入，否则 hook 槽位和 hydration 序列化 entry 错位，导致 `use_server_future` 永不 resolve、后台卡在「正在验证登录状态」。两端对齐后，子路径后台鉴权/跳转/登录已通过 Chromium 端到端验证。
+  5. 浏览器标签图标改为跟随后台头像：`index.html` 默认注入头像 favicon，客户端拿到设置后即时改写 `<link rel="icon">`。移动端收紧导航/箭头/弹窗模糊半径，作品图与后台缩略图加 `loading=lazy` + `decoding=async`，长列表区块用 `content-visibility` 延迟渲染；390px 视口无横向溢出。
 
 ---
 
 ## E. 验证已通过的部分（对照基准）
 
-- 公开页：8 张作品卡片、2 个区块标题/计数、页头导航、页脚联系方式、详情弹窗（图片 + 视频条 + 参数/年份/描述）—— 结构与数据正确。
+- 公开页：9 张作品卡片、2 个区块标题/计数、页头导航、页脚联系方式、详情弹窗（图片 + 视频条 + 参数/年份/描述）—— 结构与数据正确。
 - 后台：侧栏 4 个面板导航与标题联动、作品表格 6 列、精选开关、删除、类型筛选、作品数量 chip、基础信息/展示设置/S3 配置三个表单及保存 —— 结构与持久化正确。
 - 登录：账号密码校验、签名 Cookie、会话探测、退出。
 - 防爆破：3 次失败触发 60 秒封禁并递增，成功登录清零，模糊错误提示。

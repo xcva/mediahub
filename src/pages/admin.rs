@@ -260,7 +260,7 @@ fn WorkRow(work: Work, on_edit: EventHandler<Work>, on_changed: EventHandler<()>
         tr { class: "hover:bg-light-surface-container-low transition-colors duration-state-change",
             td { class: "py-gutter-sm px-gutter-sm sm:px-gutter-md",
                 div { class: "flex items-center gap-gutter-md",
-                    img { src: crate::pages::showcase::asset(&work.image), alt: "{work.title}", class: "w-14 h-10 sm:w-20 sm:h-12 object-cover rounded border border-light-outline-variant shrink-0 bg-light-surface-container" }
+                    img { src: crate::pages::showcase::asset(&work.image), alt: "{work.title}", loading: "lazy", decoding: "async", class: "w-14 h-10 sm:w-20 sm:h-12 object-cover rounded border border-light-outline-variant shrink-0 bg-light-surface-container" }
                     span { class: "font-title text-title-md", "{work.title}" }
                 }
             }
@@ -625,7 +625,7 @@ fn ImageGroupEditor(images: Signal<String>, cover: Signal<String>) -> Element {
                 div { class: "grid grid-cols-3 sm:grid-cols-4 gap-gutter-xs",
                     for (i, path) in paths.iter().enumerate() {
                         div { class: "relative aspect-video rounded border border-light-outline-variant overflow-hidden bg-light-surface-container group",
-                            img { src: crate::pages::showcase::asset(path), alt: short_name(path), class: "w-full h-full object-cover" }
+                            img { src: crate::pages::showcase::asset(path), alt: short_name(path), loading: "lazy", decoding: "async", class: "w-full h-full object-cover" }
                             span { class: "absolute left-1 top-1 px-1 rounded bg-light-on-background/70 text-white font-label text-label-sm", "{i + 1}" }
                             if i == 0 {
                                 span { class: "absolute right-1 top-1 px-1 rounded bg-light-primary text-light-on-primary font-label text-label-sm", "封面" }
