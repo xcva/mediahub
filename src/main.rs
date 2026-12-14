@@ -4,6 +4,7 @@ mod api;
 mod components;
 mod models;
 mod pages;
+mod upload;
 
 #[cfg(feature = "server")]
 mod auth;
@@ -11,6 +12,8 @@ mod auth;
 mod config;
 #[cfg(feature = "server")]
 mod db;
+#[cfg(feature = "server")]
+mod upload_server;
 
 use dioxus::prelude::*;
 use pages::Route;
@@ -81,7 +84,7 @@ async fn main() {
     let auth = auth::AuthState::new(db.clone(), cfg.clone());
 
     // 注入进程级共享状态（server functions 从全局读取）
-    api::init_auth_state(auth);
+    api::init_auth_state(auth.clone());
 
     tracing_subscriber_init();
     tracing::info!("MediaHub 启动: {}  base_path={:?}", cfg.addr, cfg.base_path);
@@ -94,12 +97,15 @@ async fn main() {
     tokio::fs::create_dir_all(&cfg.upload_dir)
         .await
         .expect("创建上传目录失败");
+    // 单进程部署：启动时清理上次异常退出留下的分片，避免占满磁盘。
+    upload_server::cleanup_stale_chunks(&cfg).await;
     let uploads = tower_http::services::ServeDir::new(cfg.upload_dir.clone());
-    // 媒体通过 server function 以 CBOR 上传，放宽默认 2 MB 请求体限制；
-    // 图片单张 12 MB、视频 256 MB 的具体校验在 upload_asset 中。
-    let app_router: axum::Router = axum::Router::new()
-        .nest_service("/uploads", uploads)
+    // 上传接口使用原始二进制 body（不再走 server function 的 JSON 参数），
+    // 路由自身的 body limit 是 32 MB；普通 server function 仍保留 300 MB 上限。
+    let app_router = axum::Router::new()
         .serve_dioxus_application(serve_cfg, App)
+        .merge(upload_server::router())
+        .nest_service("/uploads", uploads)
         .layer(axum::extract::DefaultBodyLimit::max(300 * 1024 * 1024));
 
     // 子路径：把整个应用（含 API / 静态资源 / SSR）nest 到 BASE_PATH 下，

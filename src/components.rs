@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
     Play, Close, PhotoLibrary, Badge, Tune, CloudUpload,
-    Visibility, Add, Lock, Logout,
+    Visibility, Add, Lock, Logout, Drag,
 }
 
 pub fn icon(name: Icon, class: &str) -> Element {
@@ -19,6 +19,7 @@ pub fn icon(name: Icon, class: &str) -> Element {
         Icon::Add => ("M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z", true),
         Icon::Lock => ("M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zM9 6c0-1.66 1.34-3 3-3s3 1.34 3 3v2H9V6zm3 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z", true),
         Icon::Logout => ("M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5-5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z", true),
+        Icon::Drag => ("M11 18c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zm-2-8c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0-6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm6 4c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z", true),
     };
     rsx! {
         svg {

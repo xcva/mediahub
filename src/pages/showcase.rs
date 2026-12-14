@@ -294,15 +294,31 @@ pub fn Showcase() -> Element {
                         // ===== 缩略图墙：显示全部，点某张放大 =====
                         div { class: "bg-light-surface-container-lowest/95 rounded-lg p-gutter-md sm:p-gutter-lg",
                             h3 { class: "font-title text-title-md text-light-on-surface pb-gutter-sm border-b border-light-outline-variant", "{w.title}" }
-                            p { class: "font-body text-label-sm text-light-on-surface-variant py-gutter-sm", "共 {total} 张 · 点击缩略图放大观看" }
-                            div { class: "grid grid-cols-3 sm:grid-cols-4 gap-gutter-xs sm:gap-gutter-sm py-gutter-sm",
+                            p { class: "font-body text-label-sm text-light-on-surface-variant py-gutter-sm", "共 {total} 张 · 第一张为封面 · 点击缩略图放大观看" }
+                            div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-gutter-sm py-gutter-sm",
                                 for (i, p) in gallery.iter().enumerate() {
                                     button {
                                         r#type: "button",
-                                        class: "relative aspect-square rounded-md overflow-hidden border border-light-outline-variant bg-light-surface-container hover:border-light-primary transition-colors duration-state-change",
+                                        class: "group relative aspect-[4/3] rounded-md overflow-hidden border border-light-outline-variant bg-light-surface-container hover:border-light-primary transition-colors duration-state-change",
                                         onclick: move |_| { photo_index.set(i); lightbox.set(true); },
-                                        img { src: asset(p), alt: "{w.title} {i+1}", loading: "lazy", decoding: "async", class: "w-full h-full object-cover" }
-                                        span { class: "absolute left-1 top-1 px-1 rounded bg-light-on-background/70 text-white font-label text-label-sm", "{i + 1}" }
+                                        // 背景用同一张图模糊铺满，主体完整显示不裁切，竖图也不留突兀白边。
+                                        img {
+                                            src: asset(p), alt: "", "aria-hidden": "true",
+                                            loading: "lazy", decoding: "async",
+                                            class: "absolute inset-0 w-full h-full object-cover scale-110 blur-sm opacity-60 pointer-events-none",
+                                        }
+                                        img {
+                                            src: asset(p), alt: "{w.title} {i+1}",
+                                            loading: "lazy", decoding: "async",
+                                            class: "relative z-10 w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]",
+                                        }
+                                        div { class: "absolute inset-x-0 bottom-0 z-20 flex items-center justify-between gap-gutter-xs bg-gradient-to-t from-black/55 to-transparent px-gutter-xs pb-1 pt-gutter-md pointer-events-none",
+                                            span { class: "font-label text-label-sm text-white/90 tabular-nums", "{i + 1} / {total}" }
+                                            span { class: "font-label text-label-sm text-white/90 opacity-0 group-hover:opacity-100 transition-opacity duration-state-change", "放大" }
+                                        }
+                                        if i == 0 {
+                                            span { class: "absolute left-1 top-1 z-20 px-1 rounded bg-light-primary text-light-on-primary font-label text-label-sm pointer-events-none", "封面" }
+                                        }
                                     }
                                 }
                             }
@@ -441,8 +457,13 @@ fn Section(
                                 }
                             }
                         } else {
-                            div { class: "aspect-[16/10] rounded-md bg-light-surface-container overflow-hidden shadow-sm group-hover:shadow-md transition-shadow duration-surface-enter",
+                            div { class: "relative aspect-[16/10] rounded-md bg-light-surface-container overflow-hidden shadow-sm group-hover:shadow-md transition-shadow duration-surface-enter",
                                 img { src: asset(&w.image), alt: "{w.title}", loading: "lazy", decoding: "async", class: "mh-card-img w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter" }
+                                if w.gallery().len() > 1 {
+                                    span { class: "absolute bottom-gutter-xs right-gutter-xs px-gutter-xs py-0.5 rounded bg-light-on-background/65 backdrop-blur-sm text-light-surface-container-lowest font-label text-label-sm tabular-nums",
+                                        "{w.gallery().len()} 张"
+                                    }
+                                }
                             }
                         }
                         h3 { class: "font-title text-label-lg sm:text-title-md text-light-on-surface group-hover:text-light-primary transition-colors duration-state-change", "{w.title}" }

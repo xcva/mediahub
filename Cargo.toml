@@ -28,7 +28,16 @@ chrono = { version = "0.4", optional = true }
 
 # wasm 端流式读取：File.slice() 逐片取字节，避免大文件整体进 wasm 内存。
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-web-sys = { version = "0.3", features = ["Blob", "File"] }
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "Event",
+    "File",
+    "ProgressEvent",
+    "XmlHttpRequest",
+    "XmlHttpRequestEventTarget",
+    "XmlHttpRequestUpload",
+] }
+wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 

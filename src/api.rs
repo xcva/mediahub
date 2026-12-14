@@ -25,11 +25,10 @@ fn auth() -> ServerFnResult<AuthState> {
     AUTH_STATE.get().cloned().ok_or_else(|| ServerFnError::new("服务未初始化"))
 }
 
-/// 读取当前请求里的会话 Cookie
+/// 读取请求头里的会话 Cookie
 #[cfg(feature = "server")]
-fn session_from_ctx(ctx: &FullstackContext) -> Option<String> {
-    let parts = ctx.parts_mut();
-    let raw = parts.headers.get(http::header::COOKIE)?.to_str().ok()?;
+fn session_from_headers(headers: &http::HeaderMap) -> Option<String> {
+    let raw = headers.get(http::header::COOKIE)?.to_str().ok()?;
     for pair in raw.split(';') {
         let mut kv = pair.splitn(2, '=');
         if kv.next()?.trim() == SESSION_COOKIE {
@@ -37,6 +36,27 @@ fn session_from_ctx(ctx: &FullstackContext) -> Option<String> {
         }
     }
     None
+}
+
+/// 读取当前请求里的会话 Cookie
+#[cfg(feature = "server")]
+fn session_from_ctx(ctx: &FullstackContext) -> Option<String> {
+    let parts = ctx.parts_mut();
+    session_from_headers(&parts.headers)
+}
+
+/// 原始上传路由（axum handler）没有 FullstackContext，用同一个签名 Cookie 校验登录。
+#[cfg(feature = "server")]
+pub(crate) fn authed_state_from_headers(headers: &http::HeaderMap) -> Option<AuthState> {
+    let state = AUTH_STATE.get()?.clone();
+    if session_from_headers(headers)
+        .map(|v| state.verify_session(&v))
+        .unwrap_or(false)
+    {
+        Some(state)
+    } else {
+        None
+    }
 }
 
 #[cfg(feature = "server")]
@@ -232,8 +252,8 @@ pub async fn save_settings(settings: std::collections::HashMap<String, String>) 
     Ok(true)
 }
 
-/// 上传本地图片，返回可直接给 asset() 使用的相对路径。
-/// 文件写入数据库同级的 uploads 目录，随数据卷一起持久化。
+/// 上传小体积素材（目前用于浏览器抓取的视频封面 JPEG）。
+/// 大文件走 `/api/upload/*` 原始二进制接口，避免 JSON 数组膨胀。
 #[server(prefix = "/api")]
 pub async fn upload_asset(name: String, bytes: Vec<u8>) -> ServerFnResult<String> {
     let state = require_auth()?;
@@ -247,7 +267,7 @@ pub async fn upload_asset(name: String, bytes: Vec<u8>) -> ServerFnResult<String
         .unwrap_or("")
         .to_ascii_lowercase();
     let is_video = matches!(ext.as_str(), "mp4" | "webm" | "ogg" | "m4v");
-    // 图片 12 MB，视频 256 MB：视频通过 CBOR 上传，限制比图片宽松。
+    // 仅服务端生成的小图会走这里；仍保留类型与大小校验。
     let max_bytes = if is_video { 256 * 1024 * 1024 } else { 12 * 1024 * 1024 };
     if bytes.len() > max_bytes {
         return Err(ServerFnError::new(if is_video {
@@ -271,7 +291,7 @@ pub async fn upload_asset(name: String, bytes: Vec<u8>) -> ServerFnResult<String
         .unwrap_or_else(|| "local".into());
     if backend != "local" {
         return Err(ServerFnError::new(
-            "当前为 S3 模式，但 S3 上传尚未接入；请到「存储配置」切回本地存储后再上传。",
+            "当前为 S3 模式，但 S3 上传尚未接入；请到「存储与上传」切回本地存储后再上传。",
         ));
     }
 
@@ -303,50 +323,8 @@ pub async fn upload_asset(name: String, bytes: Vec<u8>) -> ServerFnResult<String
     Ok(format!("uploads/{file_name}"))
 }
 
-/// 分片上传：把一片写入临时目录。upload_id 由客户端生成，服务端只作安全化处理。
-/// 每片请求体远小于反代上限（如 Cloudflare 100MB），绕过 413。
-#[server(prefix = "/api")]
-pub async fn upload_chunk(
-    upload_id: String,
-    index: usize,
-    total: usize,
-    bytes: Vec<u8>,
-) -> ServerFnResult<bool> {
-    let state = require_auth()?;
-    // 存储后端校验：非本地模式直接拒绝，避免数据落到意料之外的地方。
-    let backend = state
-        .db
-        .get_setting("storage_backend")
-        .map_err(|e| ServerFnError::new(format!("读取存储配置失败: {e}")))?
-        .unwrap_or_else(|| "local".into());
-    if backend != "local" {
-        return Err(ServerFnError::new(
-            "当前为 S3 模式，但 S3 上传尚未接入；请切回本地存储后再上传。",
-        ));
-    }
-    if bytes.is_empty() || index >= total || total == 0 {
-        return Err(ServerFnError::new("分片参数无效"));
-    }
-    // upload_id 只允许字母数字/连字符，防止路径穿越。
-    let uid: String = upload_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect();
-    if uid.is_empty() {
-        return Err(ServerFnError::new("上传标识无效"));
-    }
-    let dir = state.cfg.upload_dir.join(".chunks").join(&uid);
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|e| ServerFnError::new(format!("创建分片目录失败: {e}")))?;
-    let part = dir.join(format!("{index:06}.part"));
-    tokio::fs::write(&part, &bytes)
-        .await
-        .map_err(|e| ServerFnError::new(format!("保存分片失败: {e}")))?;
-    Ok(true)
-}
-
-/// 完成分片上传：按序拼接所有分片为最终文件，返回可给 asset() 用的相对路径。
+/// 完成分片上传：按序流式拼接所有分片为最终文件，返回可给 asset() 用的相对路径。
+/// 实际逻辑在 `upload_server::finalize`，与原始路由共用同一套校验和临时目录。
 #[server(prefix = "/api")]
 pub async fn finalize_upload(
     upload_id: String,
@@ -354,73 +332,20 @@ pub async fn finalize_upload(
     total: usize,
 ) -> ServerFnResult<String> {
     let state = require_auth()?;
-    if total == 0 {
-        return Err(ServerFnError::new("分片数量无效"));
-    }
-    let ext = std::path::Path::new(&name)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let is_video = matches!(ext.as_str(), "mp4" | "webm" | "ogg" | "m4v");
-    if !is_video && !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif") {
-        return Err(ServerFnError::new("不支持的文件类型"));
-    }
-    let max_bytes = if is_video { 2 * 1024 * 1024 * 1024 } else { 12 * 1024 * 1024 };
-    let uid: String = upload_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect();
-    let dir = state.cfg.upload_dir.join(".chunks").join(&uid);
-
-    let stem: String = std::path::Path::new(&name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("upload")
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect();
-    let stem = if stem.is_empty() { "upload".to_string() } else { stem };
-    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
-    let file_name = format!("{stamp}-{stem}.{ext}");
-    let out_path = state.cfg.upload_dir.join(&file_name);
-
-    use tokio::io::AsyncWriteExt;
-    let mut out = tokio::fs::File::create(&out_path)
+    crate::upload_server::finalize(&state, &upload_id, &name, total)
         .await
-        .map_err(|e| ServerFnError::new(format!("创建目标文件失败: {e}")))?;
-    let mut written = 0u64;
-    for i in 0..total {
-        let part = dir.join(format!("{i:06}.part"));
-        let data = tokio::fs::read(&part)
-            .await
-            .map_err(|e| ServerFnError::new(format!("读取分片 {i} 失败: {e}")))?;
-        written += data.len() as u64;
-        if written > max_bytes {
-            let _ = tokio::fs::remove_file(&out_path).await;
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-            return Err(ServerFnError::new(if is_video {
-                "视频不能超过 2 GB"
-            } else {
-                "图片不能超过 12 MB"
-            }));
-        }
-        out.write_all(&data)
-            .await
-            .map_err(|e| ServerFnError::new(format!("写入文件失败: {e}")))?;
-    }
-    out.flush()
-        .await
-        .map_err(|e| ServerFnError::new(format!("刷新文件失败: {e}")))?;
-    drop(out);
-    // 清理该上传的临时分片目录。
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-
-    Ok(format!("uploads/{file_name}"))
+        .map_err(ServerFnError::new)
 }
 
-/// 公开页只需要少量展示设置（无需登录）
-/// 本地存储真实状态：上传目录、文件数、占用字节。供后台存储面板展示，不依赖假数据。
+/// 清理上传失败留下的临时分片，返回清理的文件数。
+#[server(prefix = "/api")]
+pub async fn cleanup_upload_chunks() -> ServerFnResult<usize> {
+    let state = require_auth()?;
+    Ok(crate::upload_server::cleanup_all_chunks(&state.cfg).await)
+}
+
+/// 本地存储真实状态：上传目录、文件数、占用字节，以及临时分片残留。
+/// 供后台存储面板展示，不依赖假数据。
 #[server(prefix = "/api")]
 pub async fn storage_status() -> ServerFnResult<std::collections::HashMap<String, String>> {
     let state = require_auth()?;
@@ -444,6 +369,9 @@ pub async fn storage_status() -> ServerFnResult<std::collections::HashMap<String
     }
     out.insert("files".into(), files.to_string());
     out.insert("bytes".into(), bytes.to_string());
+    let (chunk_files, chunk_bytes) = crate::upload_server::chunk_usage(&state.cfg).await;
+    out.insert("chunk_files".into(), chunk_files.to_string());
+    out.insert("chunk_bytes".into(), chunk_bytes.to_string());
     Ok(out)
 }
 

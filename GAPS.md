@@ -131,6 +131,13 @@
 
   21. 超大文件流式读取 + 并发上传 + 大文件提醒（用户「超过800mb 怎么办呢」选流式+压缩提醒、「上传好卡 好慢 优化」）：① Dioxus 0.7 的 `read_bytes()` / `byte_stream()` 源码明确写「read the entire file into memory as a single chunk」，800MB 文件会在 wasm 里撑出约 1.6GB 峰值（Bytes + to_vec 双份拷贝），还没上传就崩。新增 `read_file_chunk`：wasms 端把 `FileData::inner()` downcast 成 `web_sys::File`，用 `slice_with_f64_and_f64(start,end)` + `array_buffer()` 每次只读 8MB 进 wasm，内存峰值降到约 24MB；非 wasm 端留占位函数只过类型检查。Cargo.toml 按 wasm32 target 加 `web-sys(Blob,File)` / `wasm-bindgen-futures` / `js-sys`。② 分片从串行改 4 路并发（`futures_util::StreamExt::for_each_concurrent(4)`）：100 片串行的网络往返延迟叠加是「卡」的根因，并发把往返压到约 1/4；每片写独立 .part 文件无需加锁；用 `Rc<Cell>` 汇总字节数，只在百分比整数值变化时 `pct.set()` 减少重渲染。③ 选中单个文件 >200MB 显示温和提醒（不阻止上传），建议 H.264 压到 150MB 内加快首页加载。④ 后台 `ImageGroupEditor` 按用户「照片分组优化」选的拖拽排序+一键设封面：缩略图 `draggable=true` + dataTransfer 传索引，drop 时 remove/insert 并重算 cover；非封面图加「设为封面」按钮直接移到第 0 位；封面图边框高亮，底部保留 ‹×› 按钮作为移动端后备，并补一行操作说明。Chromium 验证：120MB 视频约 8 秒传完、进度按 4 片一批推进、落盘 125,829,120 字节与源文件一致、`.chunks` 清空；205MB 视频显示压缩提醒且落盘 214,958,080 字节一致；「设为封面」点击后封面路径与组图顺序同步变化；合成 DragEvent 拖第 3 张到第 1 张，组图顺序按预期改变（工具原生 drag 不发 drop 事件，故用合成事件验证 handler 逻辑）。
 
+  22. 原生二进制上传 + 真实进度 + 照片组展示优化（用户「上传好慢，不管在哪里上传都要能看到上传进度，优化上传，使上传流畅，优化后台设置选项，逻辑清晰，功能好用」）：
+      ① 速度根因：上传走了 server function 的 JSON 参数，`Vec<u8>` 被序列化成数字数组，8 MB 分片膨胀到约 30 MB，还要在 wasm/SSR 两端编解码。新增 `src/upload_server.rs`，改为 axum 原生路由 `PUT /api/upload/file`、`PUT /api/upload/chunk/{uid}/{index}/{total}`、`PUT /api/upload/abort/{uid}`，请求体直接流式落盘；保留 HMAC Cookie 鉴权、类型/大小校验与分片白名单，临时分片放在 `uploads` 同级的 `.upload_chunks`，不通过静态服务暴露。
+      ② 新统一上传器 `src/upload.rs`：`XmlHttpRequest.upload.onprogress` 读取真实上行字节，按 120 ms 节流刷新 UI；大文件自动分片（默认 8 MB，可配 4/8/16 MB）、默认 6 路并发（可配 3/6/9）、失败自动重试 2 次；进度展示已传/总量、速度、预计剩余、当前文件与整批文件序号。所有入口（头像、添加作品批量/拖拽、照片分组、编辑作品分组图）共用 `UploadStatus` + `UploadProgressCard`；上传中禁止关闭弹窗/切换 Tab/重复选择，避免组件卸载取消任务留下残留分片。
+      ③ 后台「存储与上传」重做：本地存储状态显示真实目录、文件数、占用、临时分片，可一键清理残留；新增上传性能设置（分片大小/并发数）并持久化；S3 明确标注未接入，不再让用户误以为已可直传。
+      ④ 照片组展示重做：去掉单独的封面大图，整组照片改为统一 4:3 的联系表（contact sheet）网格；缩略图用同一张图模糊铺底 + `object-contain` 完整显示，竖图/宽图都不裁切主体，也不会留下大片生硬白边。卡片底部显示文件名与拖拽把手，操作区提供「设为封面 / 前后移动 / 移除」，第一张带「封面」角标与主色描边；头部新增「预览全部」。点击任意缩略图打开大图预览（左右切换、设为封面、`z-[60]` 覆盖编辑弹窗），仍支持拖拽排序。上传中锁定添加、排序、删除与手动路径编辑，避免与逐张回填的组图路径互相覆盖。公开页照片卡新增「N 张」角标，详情缩略图墙同样改为 4:3 模糊铺底 + 完整主体显示，带「封面」标记、序号与悬停「放大」，打开后放大观看。
+      ⑤ 验证：server/wasm check、release wasm + release server 构建通过；真实 Chromium 在 release 产物上验证 9 MB 图片自动切成 2 片、两片并发 PUT、进度到 100%、`.upload_chunks` 归零；照片分组 3 张种子图 + 上传 1 张后显示 4 张且封面/排序正常；公开页照片卡角标、3 张缩略图墙、放大视图与「‹ 全部」返回均正常；后台编辑弹窗的 4:3 联系表、文件名/拖拽把手/封面角标/「预览全部」也已复核；头像与添加作品上传入口沿用同一进度卡。修复了小文件 `onprogress` 把绝对字节当增量导致进度虚高的问题（改为 `seen` 差值），并在 finalize 失败时同时清理目标文件与临时分片。
+
 ---
 
 ## E. 验证已通过的部分（对照基准）

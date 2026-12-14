@@ -203,7 +203,7 @@ server {
 docker compose down          # 数据保留在 ./data
 ```
 
-本地上传只接受 `jpg / png / webp / gif / avif`，单张上限 12 MB；上传后返回 `uploads/xxx.jpg` 形式路径，公开页会自动带上 `BASE_PATH` 前缀。
+本地上传支持 `jpg / png / webp / gif / avif` 图片（单张 12 MB）和 `mp4 / webm / ogg / m4v` 视频（单个 2 GB）。文件通过原始二进制接口流式落盘，超过 8 MB 自动分片并并发上传，分片大小与并发数可在后台「存储与上传」调整；上传后返回 `uploads/xxx.jpg` 形式路径，公开页会自动带上 `BASE_PATH` 前缀。
 
 表结构：
 
