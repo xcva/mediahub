@@ -90,6 +90,8 @@ pub fn AdminPage() -> Element {
     // 徽章显示实际存储后端，不再展示误导性的「S3 已启用/已连接」：
     // 本地存储是真实可用的默认方式；S3 仅配置占位、上传对接未实现。
     let backend = cfg.get("storage_backend").cloned().unwrap_or_else(|| "local".into());
+    // key 随后端变化，强制 StoragePanel 重建以重新读取 cfg（避免本地状态缓存与数据库不一致）。
+    let storage_key = format!("storage-{backend}");
     let (s3_status, s3_tone) = if backend == "local" {
         ("本地存储 · 可用".to_string(), BadgeTone::Primary)
     } else {
@@ -175,7 +177,7 @@ pub fn AdminPage() -> Element {
                         },
                         Panel::Profile => rsx! { ProfilePanel { cfg: cfg.clone(), on_changed: move |_| settings.restart() } },
                         Panel::Display => rsx! { DisplayPanel { cfg: cfg.clone() } },
-                        Panel::Storage => rsx! { StoragePanel { cfg: cfg.clone() } },
+                        Panel::Storage => rsx! { StoragePanel { key: "{storage_key}", cfg: cfg.clone(), on_changed: move |_| settings.restart() } },
                     }
                 }
             }
@@ -675,8 +677,10 @@ fn human_bytes(n: u64) -> String {
 }
 
 #[component]
-fn StoragePanel(cfg: HashMap<String, String>) -> Element {
-    let mut backend = use_signal(|| cfg.get("storage_backend").cloned().unwrap_or_else(|| "local".into()));
+fn StoragePanel(cfg: HashMap<String, String>, on_changed: EventHandler<()>) -> Element {
+    // backend 从 cfg 初始化；切换后父组件 restart settings 刷新 cfg，
+    // 调用处用 key=backend 让本组件重建，signal 随之重新读取，保持与数据库一致。
+    let backend = use_signal(|| cfg.get("storage_backend").cloned().unwrap_or_else(|| "local".into()));
     let mut endpoint = use_signal(|| cfg.get("s3_endpoint").cloned().unwrap_or_default());
     let mut bucket = use_signal(|| cfg.get("s3_bucket").cloned().unwrap_or_default());
     let mut access_key = use_signal(|| cfg.get("s3_access_key").cloned().unwrap_or_default());
@@ -724,8 +728,13 @@ fn StoragePanel(cfg: HashMap<String, String>) -> Element {
                     r#type: "button",
                     class: if is_local { "flex flex-col items-start gap-gutter-xs rounded-lg border-2 border-light-primary bg-light-primary-container p-gutter-md text-left" } else { "flex flex-col items-start gap-gutter-xs rounded-lg border border-light-outline-variant bg-light-surface-container-low p-gutter-md text-left hover:border-light-primary" },
                     onclick: move |_| {
-                        spawn(async move { let _ = save_settings(HashMap::from([("storage_backend".into(), "local".into())])).await; });
-                        backend.set("local".into());
+                        let cb = on_changed;
+                        spawn(async move {
+                            // 先写库成功再通知父组件刷新 cfg；UI 只跟随数据库，不提前改本地状态。
+                            if save_settings(HashMap::from([("storage_backend".into(), "local".into())])).await.is_ok() {
+                                cb.call(());
+                            }
+                        });
                     },
                     span { class: "font-title text-title-md text-light-on-surface", "本地存储" }
                     span { class: "font-body text-label-sm text-light-on-surface-variant", "文件保存到服务器 uploads 目录，随数据卷持久化。开箱即用。" }
@@ -735,8 +744,12 @@ fn StoragePanel(cfg: HashMap<String, String>) -> Element {
                     r#type: "button",
                     class: if !is_local { "flex flex-col items-start gap-gutter-xs rounded-lg border-2 border-light-primary bg-light-primary-container p-gutter-md text-left" } else { "flex flex-col items-start gap-gutter-xs rounded-lg border border-light-outline-variant bg-light-surface-container-low p-gutter-md text-left hover:border-light-primary" },
                     onclick: move |_| {
-                        spawn(async move { let _ = save_settings(HashMap::from([("storage_backend".into(), "s3".into())])).await; });
-                        backend.set("s3".into());
+                        let cb = on_changed;
+                        spawn(async move {
+                            if save_settings(HashMap::from([("storage_backend".into(), "s3".into())])).await.is_ok() {
+                                cb.call(());
+                            }
+                        });
                     },
                     span { class: "font-title text-title-md text-light-on-surface", "S3 对象存储" }
                     span { class: "font-body text-label-sm text-light-on-surface-variant", "AWS S3 / R2 / OSS 兼容协议。配置可保存，上传对接尚未启用。" }
@@ -789,7 +802,8 @@ fn StoragePanel(cfg: HashMap<String, String>) -> Element {
                         m.insert("s3_cdn_domain".into(), cdn());
                         m.insert("s3_photo_prefix".into(), photo_prefix());
                         m.insert("s3_video_prefix".into(), video_prefix());
-                        spawn(async move { let _ = save_settings(m).await; saved.set(true); });
+                        let cb = on_changed;
+                        spawn(async move { let _ = save_settings(m).await; saved.set(true); cb.call(()); });
                     }, "保存配置"
                 }
             }

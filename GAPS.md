@@ -122,6 +122,7 @@
   14. 首页加载性能优化（用户反馈「上传图片和视频之后首页加载很慢」）：图片本就已 `loading=lazy` + `decoding=async` + 区块 `content-visibility`，瓶颈是上一轮的视频卡片全部 `autoplay` 并发加载/解码。改为懒加载：卡片 video 的 src 存到 `data-src`，`IntersectionObserver`（rootMargin 200px）在进入视口才赋 src 并 play，离开视口 pause；弹窗 video 不带 `data-lazy` 仍立即播放。Chromium 单元验证：注入离屏 video `hasSrc:false/readyState:0`，`scrollIntoView` 后 `hasSrc:true/readyState:4/videoWidth:960`。
   15. 后台上传/分组逻辑清晰化（用户反馈「上传逻辑和分类逻辑优化，要清晰点」「不能快速选择图片进行批量分组」）：① 两个入口职责分明——顶栏「手动添加」（AddWorkModal，纯路径录入，删掉只填 key 不上传的误导文件框，标题/说明注明用「上传文件」传本地文件）与「上传文件」（BatchUploadModal，选/拖本地文件），文案对齐；② 新增 `bulk_set_category` API + DB 单事务方法，批量工具条加「分类标签输入 + 设为分类」按钮，选中作品可一键批量分组；③ 手动添加的 duration 不再硬编码 `02:00`。
   16. 本地存储支持（用户「添加本地存储支持」→ 明确为「后台存储方式选择」）：把原「S3 对象存储配置」面板重构为「存储配置」二选一——**本地存储**（真实可用、默认，文件存服务器 uploads 目录随数据卷持久化）与 **S3 对象存储**（配置可保存但上传对接未实现，明确标注）。新增设置 `storage_backend`（默认 local）、server fn `storage_status()` 返回本地存储真实状态（目录/文件数/占用字节），面板本地卡片显示实时状态；删除假的「测试连接·连接正常」反馈（S3 从未真正连通，不再误导）。`upload_asset` 按 `storage_backend` 分支：local 照常写 uploads；非 local 直接报明确错误，避免静默写本地却假装 S3。顺手删除失效的 `Icon::Sync`。后续用户反馈 S3 表单上方的红字警告碍眼（截图文字被选中），按用户要求删除该常驻红字；S3 表单保留可编辑、数据库配置不动，真正上传时仍由 `upload_asset` 的运行时错误明确提示。Chromium 验证：切到 S3 显示表单无红字、切回本地表单隐藏且状态同步。
+  17. 存储切换状态不同步 bug（用户截图：顶栏徽章显示「本地存储·可用」但上传报「当前为 S3 模式」）：根因是切换只写了数据库、没有刷新顶栏的 settings 缓存；且 `use_signal(|| cfg.get(...))` 只在组件首次挂载读一次 cfg，缓存与数据库双重不一致。修复为单一数据源：切换按钮 await `save_settings` 成功后调用 `on_changed`（= 父组件 `settings.restart()`）刷新 cfg；StoragePanel 的 backend 只从 cfg 读取、不再本地 set；调用处用 `key="storage-{backend}"` 让组件随后端值重建、signal 重新初始化。顶栏徽章与面板同源 cfg，切换后同步刷新。
 
 ---
 
