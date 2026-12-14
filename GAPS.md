@@ -23,7 +23,7 @@
 | B3 | 不修复 | 原型自身双标题设定，单一数据源是产品化取舍，见下文判断。 |
 | B4 | 不修复 | 与设计稿行为一致，见下文判断。 |
 | D1 | 未验证 | 本地无 Docker，需在有 Docker 的机器上执行 `docker compose build`。构建链路的等价本地命令已全部通过。 |
-| D2 | 已验证 | 真实 Chromium 完成根路径与 `/portfolio/` 两套 E2E：首页 hydration、弹窗打开/ESC 关闭、登录跳转、后台面板、S3 测试提示淡出、移动端预览入口、静态资源/字体/WASM/API 全部 200。批量上传、拖拽上传、视频真实首帧/播放与降级、种子不覆盖、上传进度、视频懒加载、批量分组均做专项验证（见 D2-9~15）。 |
+| D2 | 已验证 | 真实 Chromium 完成根路径与 `/portfolio/` 两套 E2E：首页 hydration、弹窗打开/ESC 关闭、登录跳转、后台面板、移动端预览入口、静态资源/字体/WASM/API 全部 200。批量上传、拖拽上传、视频真实首帧/播放与降级、种子不覆盖、上传进度、视频懒加载、批量分组、本地/S3 存储选择均做专项验证（见 D2-9~16）。 |
 
 ---
 
@@ -121,6 +121,7 @@
   13. 上传进度可见（用户截图「要看到进度」）：批量上传原先只有「已上传 N 个文件，正在处理…」纯文字，无进度条。新增 `total`/`current` signal：上传时写入总数，逐阶段更新当前文件与阶段（读取中/上传中/读取时长/生成封面），`done` 每完成一个递增；进度条百分比用 `use_memo` 派生（**坑**：写成普通 `let pct` 只算一次，进度条永远停在 0%，必须 memo 化才会随 signal 更新）。UI 显示「正在处理 X / Y 个文件」+ 百分比 + 进度条 + 当前文件名。Chromium 用 6 个大视频验证 observer 捕捉到 `width:0% → 16%`，确认进度推进。
   14. 首页加载性能优化（用户反馈「上传图片和视频之后首页加载很慢」）：图片本就已 `loading=lazy` + `decoding=async` + 区块 `content-visibility`，瓶颈是上一轮的视频卡片全部 `autoplay` 并发加载/解码。改为懒加载：卡片 video 的 src 存到 `data-src`，`IntersectionObserver`（rootMargin 200px）在进入视口才赋 src 并 play，离开视口 pause；弹窗 video 不带 `data-lazy` 仍立即播放。Chromium 单元验证：注入离屏 video `hasSrc:false/readyState:0`，`scrollIntoView` 后 `hasSrc:true/readyState:4/videoWidth:960`。
   15. 后台上传/分组逻辑清晰化（用户反馈「上传逻辑和分类逻辑优化，要清晰点」「不能快速选择图片进行批量分组」）：① 两个入口职责分明——顶栏「手动添加」（AddWorkModal，纯路径录入，删掉只填 key 不上传的误导文件框，标题/说明注明用「上传文件」传本地文件）与「上传文件」（BatchUploadModal，选/拖本地文件），文案对齐；② 新增 `bulk_set_category` API + DB 单事务方法，批量工具条加「分类标签输入 + 设为分类」按钮，选中作品可一键批量分组；③ 手动添加的 duration 不再硬编码 `02:00`。
+  16. 本地存储支持（用户「添加本地存储支持」→ 明确为「后台存储方式选择」）：把原「S3 对象存储配置」面板重构为「存储配置」二选一——**本地存储**（真实可用、默认，文件存服务器 uploads 目录随数据卷持久化）与 **S3 对象存储**（配置可保存但上传对接未实现，明确标注）。新增设置 `storage_backend`（默认 local）、server fn `storage_status()` 返回本地存储真实状态（目录/文件数/占用字节），面板本地卡片显示实时状态；删除假的「测试连接·连接正常」反馈（S3 从未真正连通，不再误导）。`upload_asset` 按 `storage_backend` 分支：local 照常写 uploads；非 local 直接报明确错误，避免静默写本地却假装 S3。顺手删除失效的 `Icon::Sync`。
 
 ---
 

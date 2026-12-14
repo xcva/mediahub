@@ -3,7 +3,7 @@
 use crate::api::{
     bulk_create_works, bulk_delete_works, bulk_set_category, bulk_set_featured, check_auth, create_work, delete_work,
     get_settings,
-    list_works, logout, save_settings, set_work_featured, update_work, upload_asset,
+    list_works, logout, save_settings, set_work_featured, storage_status, update_work, upload_asset,
 };
 use crate::components::{icon, BadgeLabel, BadgeTone, Icon};
 use crate::models::Work;
@@ -87,16 +87,13 @@ pub fn AdminPage() -> Element {
     let owner = cfg.get("display_name").cloned().unwrap_or_else(|| "YourName".into());
     let page_title = format!("{} 的作品集", owner);
 
-    // S3 状态只反映「是否已启用并填写 Bucket」，不再误报为已连接：
-    // 当前项目没有做真实连通性探测，不能把占位配置显示成连接成功。
-    let s3_enabled = cfg.get("s3_enabled").map(|v| v == "1").unwrap_or(false);
-    let s3_bucket = cfg.get("s3_bucket").cloned().unwrap_or_default();
-    let (s3_status, s3_tone) = if !s3_enabled {
-        ("S3 未启用".to_string(), BadgeTone::Secondary)
-    } else if s3_bucket.trim().is_empty() {
-        ("S3 已启用 · 未配置 Bucket".to_string(), BadgeTone::Secondary)
+    // 徽章显示实际存储后端，不再展示误导性的「S3 已启用/已连接」：
+    // 本地存储是真实可用的默认方式；S3 仅配置占位、上传对接未实现。
+    let backend = cfg.get("storage_backend").cloned().unwrap_or_else(|| "local".into());
+    let (s3_status, s3_tone) = if backend == "local" {
+        ("本地存储 · 可用".to_string(), BadgeTone::Primary)
     } else {
-        (format!("S3 已启用 · {s3_bucket}"), BadgeTone::Primary)
+        ("S3 模式 · 上传未接入".to_string(), BadgeTone::Secondary)
     };
 
     rsx! {
@@ -118,7 +115,7 @@ pub fn AdminPage() -> Element {
                         NavBtn { label: "作品管理", ico: Icon::PhotoLibrary, active: panel() == Panel::Works, onclick: move |_| panel.set(Panel::Works) }
                         NavBtn { label: "基础信息", ico: Icon::Badge, active: panel() == Panel::Profile, onclick: move |_| panel.set(Panel::Profile) }
                         NavBtn { label: "展示设置", ico: Icon::Tune, active: panel() == Panel::Display, onclick: move |_| panel.set(Panel::Display) }
-                        NavBtn { label: "存储配置 (S3)", ico: Icon::CloudUpload, active: panel() == Panel::Storage, onclick: move |_| panel.set(Panel::Storage) }
+                        NavBtn { label: "存储配置", ico: Icon::CloudUpload, active: panel() == Panel::Storage, onclick: move |_| panel.set(Panel::Storage) }
                     }
                 }
                 div { class: "p-gutter-lg border-t border-light-outline-variant hidden lg:flex flex-col gap-gutter-sm",
@@ -139,7 +136,7 @@ pub fn AdminPage() -> Element {
             div { class: "flex-1 flex flex-col min-w-0",
                 header { class: "min-h-14 py-gutter-sm sm:py-0 bg-light-surface-container-lowest border-b border-light-outline-variant px-gutter-md sm:px-gutter-lg flex flex-wrap sm:flex-nowrap items-center justify-between gap-gutter-sm sm:gap-gutter-md",
                     div { class: "flex items-center gap-gutter-sm",
-                        h1 { class: "font-headline text-headline-md", match panel() { Panel::Works => "作品管理", Panel::Profile => "基础信息", Panel::Display => "展示设置", Panel::Storage => "存储配置 (S3)" } }
+                        h1 { class: "font-headline text-headline-md", match panel() { Panel::Works => "作品管理", Panel::Profile => "基础信息", Panel::Display => "展示设置", Panel::Storage => "存储配置" } }
                         span { class: "px-gutter-sm py-gutter-xs rounded bg-light-surface-container text-light-on-surface-variant font-label text-label-sm", "首页已精选 {featured_count} / {all.len()} 项" }
                     }
                     div { class: "flex items-center gap-gutter-sm",
@@ -664,8 +661,22 @@ fn SwitchRow(title: &'static str, desc: &'static str, value: bool, on_toggle: Ev
     }
 }
 
+/// 字节数转人类可读（KB/MB/GB）。
+fn human_bytes(n: u64) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else if n < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", n as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
 #[component]
 fn StoragePanel(cfg: HashMap<String, String>) -> Element {
+    let mut backend = use_signal(|| cfg.get("storage_backend").cloned().unwrap_or_else(|| "local".into()));
     let mut endpoint = use_signal(|| cfg.get("s3_endpoint").cloned().unwrap_or_default());
     let mut bucket = use_signal(|| cfg.get("s3_bucket").cloned().unwrap_or_default());
     let mut access_key = use_signal(|| cfg.get("s3_access_key").cloned().unwrap_or_default());
@@ -673,64 +684,114 @@ fn StoragePanel(cfg: HashMap<String, String>) -> Element {
     let mut cdn = use_signal(|| cfg.get("s3_cdn_domain").cloned().unwrap_or_default());
     let mut photo_prefix = use_signal(|| cfg.get("s3_photo_prefix").cloned().unwrap_or_default());
     let mut video_prefix = use_signal(|| cfg.get("s3_video_prefix").cloned().unwrap_or_default());
-    let mut enabled = use_signal(|| cfg.get("s3_enabled").map(|v| v != "0").unwrap_or(true));
     let mut saved = use_signal(|| false);
-    let mut tested = use_signal(|| false);
+    let status = use_signal(|| None::<HashMap<String, String>>);
+
+    // 拉取本地存储真实状态（目录/文件数/占用）。切换后端时重新拉取。
+    {
+        let refresh = backend;
+        let s = status;
+        use_effect(move || {
+            let _ = refresh();
+            let mut sig = s;
+            spawn(async move {
+                if let Ok(r) = storage_status().await {
+                    sig.set(Some(r));
+                }
+            });
+        });
+    }
+
+    let is_local = backend() == "local";
+    let st = status();
+    let dir = st.as_ref().and_then(|m| m.get("dir").cloned()).unwrap_or_default();
+    let files = st.as_ref().and_then(|m| m.get("files").cloned()).unwrap_or_default();
+    let used = st.as_ref().and_then(|m| m.get("bytes").cloned())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(human_bytes)
+        .unwrap_or_default();
+
     rsx! {
         section { class: "bg-light-surface-container-lowest border border-light-outline-variant rounded-lg p-gutter-md sm:p-gutter-lg flex flex-col gap-gutter-md",
-            div { class: "flex items-center justify-between pb-gutter-sm border-b border-light-outline-variant",
-                div { class: "flex flex-col",
-                    h2 { class: "font-title text-title-md", "S3 对象存储配置" }
-                    span { class: "font-body text-body-md text-light-on-surface-variant", "支持 AWS S3、Cloudflare R2、阿里云 OSS 及兼容协议" }
+            div { class: "pb-gutter-sm border-b border-light-outline-variant",
+                h2 { class: "font-title text-title-md", "存储配置" }
+                span { class: "font-body text-body-md text-light-on-surface-variant", "选择作品文件的保存位置" }
+            }
+
+            // 存储方式二选一
+            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-gutter-md",
+                button {
+                    r#type: "button",
+                    class: if is_local { "flex flex-col items-start gap-gutter-xs rounded-lg border-2 border-light-primary bg-light-primary-container p-gutter-md text-left" } else { "flex flex-col items-start gap-gutter-xs rounded-lg border border-light-outline-variant bg-light-surface-container-low p-gutter-md text-left hover:border-light-primary" },
+                    onclick: move |_| {
+                        spawn(async move { let _ = save_settings(HashMap::from([("storage_backend".into(), "local".into())])).await; });
+                        backend.set("local".into());
+                    },
+                    span { class: "font-title text-title-md text-light-on-surface", "本地存储" }
+                    span { class: "font-body text-label-sm text-light-on-surface-variant", "文件保存到服务器 uploads 目录，随数据卷持久化。开箱即用。" }
+                    span { class: "font-label text-label-sm text-light-primary", if is_local { "● 当前使用" } else { "点击启用" } }
                 }
                 button {
-                    r#type: "button", role: "switch", "aria-checked": enabled(),
-                    class: if enabled() { "relative inline-flex h-6 w-11 items-center rounded-full bg-light-primary" } else { "relative inline-flex h-6 w-11 items-center rounded-full bg-light-outline/40" },
-                    onclick: move |_| enabled.set(!enabled()),
-                    span { class: if enabled() { "inline-block h-4 w-4 transform rounded-full bg-light-on-primary transition-transform translate-x-6" } else { "inline-block h-4 w-4 transform rounded-full bg-light-on-primary transition-transform translate-x-0" } }
+                    r#type: "button",
+                    class: if !is_local { "flex flex-col items-start gap-gutter-xs rounded-lg border-2 border-light-primary bg-light-primary-container p-gutter-md text-left" } else { "flex flex-col items-start gap-gutter-xs rounded-lg border border-light-outline-variant bg-light-surface-container-low p-gutter-md text-left hover:border-light-primary" },
+                    onclick: move |_| {
+                        spawn(async move { let _ = save_settings(HashMap::from([("storage_backend".into(), "s3".into())])).await; });
+                        backend.set("s3".into());
+                    },
+                    span { class: "font-title text-title-md text-light-on-surface", "S3 对象存储" }
+                    span { class: "font-body text-label-sm text-light-on-surface-variant", "AWS S3 / R2 / OSS 兼容协议。配置可保存，上传对接尚未启用。" }
+                    span { class: "font-label text-label-sm text-light-primary", if !is_local { "● 当前选择" } else { "点击选择" } }
                 }
             }
-            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-gutter-md",
-                Field { label: "Endpoint / 区域节点", value: endpoint(), on_input: move |v| endpoint.set(v) }
-                Field { label: "Bucket 存储桶名称", value: bucket(), on_input: move |v| bucket.set(v) }
-            }
-            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-gutter-md",
-                Field { label: "Access Key ID", value: access_key(), on_input: move |v| access_key.set(v) }
-                Field { label: "Secret Access Key", value: secret_key(), on_input: move |v| secret_key.set(v) }
-            }
-            Field { label: "自定义 CDN / 访问域名", value: cdn(), on_input: move |v| cdn.set(v) }
-            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-gutter-md",
-                Field { label: "照片存储路径前缀", value: photo_prefix(), on_input: move |v| photo_prefix.set(v) }
-                Field { label: "视频存储路径前缀", value: video_prefix(), on_input: move |v| video_prefix.set(v) }
-            }
-            div { class: "pt-gutter-sm flex flex-wrap items-center justify-between gap-gutter-md border-t border-light-outline-variant",
-                div { class: "flex items-center gap-gutter-sm",
-                    button {
-                        r#type: "button",
-                        class: "inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded border border-light-outline-variant bg-light-surface-container-low text-light-on-surface hover:border-light-primary font-body text-label-lg transition-colors duration-state-change",
-                        onclick: move |_| tested.set(true),
-                        {icon(Icon::Sync, "w-5 h-5")}
-                        span { "测试连接" }
+
+            if is_local {
+                div { class: "flex flex-col gap-gutter-xs rounded-lg bg-light-surface-container-low border border-light-outline-variant p-gutter-md",
+                    span { class: "font-label text-label-sm text-light-on-surface-variant", "本地存储状态" }
+                    div { class: "flex items-center gap-gutter-sm",
+                        span { class: "inline-block w-2 h-2 rounded-full bg-success" }
+                        span { class: "font-body text-body-md text-light-on-surface", "可用 · 文件直接保存到服务器" }
                     }
-                    if tested() { span { class: "mh-flash font-label text-label-sm text-light-primary", "连接正常 · Bucket 可读写" } }
+                    p { class: "font-label text-label-sm text-light-on-surface-variant break-all", "目录：{dir}" }
+                    div { class: "flex items-center gap-gutter-lg font-label text-label-sm text-light-on-surface-variant",
+                        span { "文件 {files} 个" }
+                        span { "占用 {used}" }
+                    }
                 }
-                div { class: "flex items-center gap-gutter-md",
-                    if saved() { span { class: "mh-flash font-body text-body-md text-light-primary", "S3 配置已保存" } }
-                    button {
-                        class: "px-gutter-lg py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:bg-light-primary-container",
-                        onclick: move |_| {
-                            let mut m = HashMap::new();
-                            m.insert("s3_enabled".into(), if enabled() { "1" } else { "0" }.into());
-                            m.insert("s3_endpoint".into(), endpoint());
-                            m.insert("s3_bucket".into(), bucket());
-                            m.insert("s3_access_key".into(), access_key());
-                            m.insert("s3_secret_key".into(), secret_key());
-                            m.insert("s3_cdn_domain".into(), cdn());
-                            m.insert("s3_photo_prefix".into(), photo_prefix());
-                            m.insert("s3_video_prefix".into(), video_prefix());
-                            spawn(async move { let _ = save_settings(m).await; saved.set(true); });
-                        }, "保存配置"
+            } else {
+                div { class: "flex flex-col gap-gutter-md border-t border-light-outline-variant pt-gutter-md",
+                    p { class: "font-body text-label-sm text-light-error", "注意：S3 上传对接尚未实现。切换到 S3 后上传会提示不可用；配置仅作预留，请切回本地存储以正常上传。" }
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-gutter-md",
+                        Field { label: "Endpoint / 区域节点", value: endpoint(), on_input: move |v| endpoint.set(v) }
+                        Field { label: "Bucket 存储桶名称", value: bucket(), on_input: move |v| bucket.set(v) }
                     }
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-gutter-md",
+                        Field { label: "Access Key ID", value: access_key(), on_input: move |v| access_key.set(v) }
+                        Field { label: "Secret Access Key", value: secret_key(), on_input: move |v| secret_key.set(v) }
+                    }
+                    Field { label: "自定义 CDN / 访问域名", value: cdn(), on_input: move |v| cdn.set(v) }
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-gutter-md",
+                        Field { label: "照片存储路径前缀", value: photo_prefix(), on_input: move |v| photo_prefix.set(v) }
+                        Field { label: "视频存储路径前缀", value: video_prefix(), on_input: move |v| video_prefix.set(v) }
+                    }
+                }
+            }
+
+            div { class: "pt-gutter-sm flex flex-wrap items-center justify-end gap-gutter-md border-t border-light-outline-variant",
+                if saved() { span { class: "mh-flash font-body text-body-md text-light-primary", "配置已保存" } }
+                button {
+                    class: "px-gutter-lg py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:bg-light-primary-container",
+                    onclick: move |_| {
+                        let mut m = HashMap::new();
+                        m.insert("storage_backend".into(), backend());
+                        m.insert("s3_endpoint".into(), endpoint());
+                        m.insert("s3_bucket".into(), bucket());
+                        m.insert("s3_access_key".into(), access_key());
+                        m.insert("s3_secret_key".into(), secret_key());
+                        m.insert("s3_cdn_domain".into(), cdn());
+                        m.insert("s3_photo_prefix".into(), photo_prefix());
+                        m.insert("s3_video_prefix".into(), video_prefix());
+                        spawn(async move { let _ = save_settings(m).await; saved.set(true); });
+                    }, "保存配置"
                 }
             }
         }

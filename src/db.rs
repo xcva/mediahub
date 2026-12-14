@@ -316,6 +316,8 @@ pub fn seed_if_empty(db: &Database) -> SqlResult<()> {
         ("show_videos", "1"),
         ("show_photos", "1"),
         ("minimal_cards", "1"),
+        // 存储后端：local = 文件存服务器 uploads 目录（真实可用，默认）；s3 = 仅保留配置占位。
+        ("storage_backend", "local"),
         ("s3_enabled", "0"),
         ("s3_endpoint", "https://s3.ap-east-1.amazonaws.com"),
         ("s3_bucket", "your-bucket-name"),

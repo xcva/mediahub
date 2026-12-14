@@ -262,6 +262,19 @@ pub async fn upload_asset(name: String, bytes: Vec<u8>) -> ServerFnResult<String
         ));
     }
 
+    // 存储后端：当前只有本地存储是真实实现的。若用户在后台切到 S3，
+    // 明确报错而不是静默写本地再假装成功，避免数据落到意料之外的地方。
+    let backend = state
+        .db
+        .get_setting("storage_backend")
+        .map_err(|e| ServerFnError::new(format!("读取存储配置失败: {e}")))?
+        .unwrap_or_else(|| "local".into());
+    if backend != "local" {
+        return Err(ServerFnError::new(
+            "当前为 S3 模式，但 S3 上传尚未接入；请到「存储配置」切回本地存储后再上传。",
+        ));
+    }
+
     let stem = std::path::Path::new(&name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -291,6 +304,33 @@ pub async fn upload_asset(name: String, bytes: Vec<u8>) -> ServerFnResult<String
 }
 
 /// 公开页只需要少量展示设置（无需登录）
+/// 本地存储真实状态：上传目录、文件数、占用字节。供后台存储面板展示，不依赖假数据。
+#[server(prefix = "/api")]
+pub async fn storage_status() -> ServerFnResult<std::collections::HashMap<String, String>> {
+    let state = require_auth()?;
+    let mut out = std::collections::HashMap::new();
+    out.insert("backend".into(), state.db.get_setting("storage_backend")
+        .map_err(|e| ServerFnError::new(format!("读取存储配置失败: {e}")))?
+        .unwrap_or_else(|| "local".into()));
+    let dir = state.cfg.upload_dir.to_string_lossy().into_owned();
+    out.insert("dir".into(), dir.clone());
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    if let Ok(mut rd) = tokio::fs::read_dir(&state.cfg.upload_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            if let Ok(meta) = entry.metadata().await {
+                if meta.is_file() {
+                    files += 1;
+                    bytes += meta.len();
+                }
+            }
+        }
+    }
+    out.insert("files".into(), files.to_string());
+    out.insert("bytes".into(), bytes.to_string());
+    Ok(out)
+}
+
 #[server(prefix = "/api")]
 pub async fn public_settings() -> ServerFnResult<std::collections::HashMap<String, String>> {
     let state = auth()?;
