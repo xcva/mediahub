@@ -111,6 +111,8 @@
   3. Dioxus 0.7 的 `LaunchBuilder` 在有 base_path 时会二次调用 `set_server_url`，先产生相对 URL 解析失败、后产生 `OnceLock` 重复设置 panic。客户端改为直接调用 `dioxus::web::launch::launch_cfg` 并自行设置带二级路径的 server URL（占位 origin，wasm fetch 只用 path）。
   4. 子路径下 router 会把完整 pathname 拿去匹配路由表导致 404。现通过 `provide_fullstack_history_context` 注入带 prefix 的历史解决。**关键约束**：SSR 与 wasm 必须在 `App()` 同一位置、同样次数调用该注入，否则 hook 槽位和 hydration 序列化 entry 错位，导致 `use_server_future` 永不 resolve、后台卡在「正在验证登录状态」。两端对齐后，子路径后台鉴权/跳转/登录已通过 Chromium 端到端验证。
   5. 浏览器标签图标改为跟随后台头像：`index.html` 默认注入头像 favicon，客户端拿到设置后即时改写 `<link rel="icon">`。移动端收紧导航/箭头/弹窗模糊半径，作品图与后台缩略图加 `loading=lazy` + `decoding=async`，长列表区块用 `content-visibility` 延迟渲染；390px 视口无横向溢出。
+  6. 作品列表 S3 状态不再把占位配置误报为「已连接」：未启用显示「S3 未启用」，启用但未填 Bucket 显示「S3 已启用 · 未配置 Bucket」，启用且填写后显示「S3 已启用 · {bucket}」。
+  7. 后台作品列表增加批量操作：表头/行复选框、全选本页、取消选择、批量精选、取消精选、批量删除（二次确认）。批量接口在单事务中执行，已用 Chromium 验证 10 项全选、精选状态切换与批量删除生效。
 
 ---
 

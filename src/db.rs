@@ -114,6 +114,33 @@ impl Database {
         Ok(())
     }
 
+    /// 批量更新首页展示状态，单事务提交，返回实际影响行数。
+    pub fn bulk_set_featured(&self, ids: &[i64], featured: bool) -> SqlResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        for id in ids {
+            changed += tx.execute(
+                "UPDATE works SET featured=?2 WHERE id=?1",
+                params![id, featured as i32],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// 批量删除作品，单事务提交，返回实际删除行数。
+    pub fn bulk_delete_works(&self, ids: &[i64]) -> SqlResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        for id in ids {
+            changed += tx.execute("DELETE FROM works WHERE id=?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// 老库升级后补齐组图字段：按示例作品标题填入对应组图，其余作品回退到单张封面。
     pub fn backfill_group_images(&self) -> SqlResult<()> {
         for w in self.list_works(false)? {

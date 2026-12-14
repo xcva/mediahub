@@ -1,13 +1,13 @@
 //! 后台管理页：作品管理 / 基础信息 / 展示设置 / S3 配置。
 //! 数据全部落 SQLite，修改实时反映到公开页。
 use crate::api::{
-    check_auth, create_work, delete_work, get_settings, list_works, logout,
-    save_settings, set_work_featured, update_work, upload_asset,
+    bulk_delete_works, bulk_set_featured, check_auth, create_work, delete_work, get_settings,
+    list_works, logout, save_settings, set_work_featured, update_work, upload_asset,
 };
 use crate::components::{icon, BadgeLabel, BadgeTone, Icon};
 use crate::models::Work;
 use dioxus::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::pages::Route;
 
@@ -75,6 +75,18 @@ pub fn AdminPage() -> Element {
     let owner = cfg.get("display_name").cloned().unwrap_or_else(|| "YourName".into());
     let page_title = format!("{} 的作品集", owner);
 
+    // S3 状态只反映「是否已启用并填写 Bucket」，不再误报为已连接：
+    // 当前项目没有做真实连通性探测，不能把占位配置显示成连接成功。
+    let s3_enabled = cfg.get("s3_enabled").map(|v| v == "1").unwrap_or(false);
+    let s3_bucket = cfg.get("s3_bucket").cloned().unwrap_or_default();
+    let (s3_status, s3_tone) = if !s3_enabled {
+        ("S3 未启用".to_string(), BadgeTone::Secondary)
+    } else if s3_bucket.trim().is_empty() {
+        ("S3 已启用 · 未配置 Bucket".to_string(), BadgeTone::Secondary)
+    } else {
+        (format!("S3 已启用 · {s3_bucket}"), BadgeTone::Primary)
+    };
+
     rsx! {
         document::Title { "{page_title}" }
         div { class: "min-h-screen w-full flex flex-col lg:flex-row bg-light-surface text-light-on-surface font-body antialiased",
@@ -140,7 +152,7 @@ pub fn AdminPage() -> Element {
                             WorksPanel {
                                 all: all.clone(), filtered: filtered.iter().map(|w| (*w).clone()).collect(),
                                 filter: filter(), video_count: video_count, photo_count: photo_count,
-                                bucket: cfg.get("s3_bucket").cloned().unwrap_or_default(),
+                                s3_status: s3_status.clone(), s3_tone: s3_tone,
                                 on_filter: move |f: String| filter.set(f),
                                 on_edit: move |w: Work| editing.set(Some(w)),
                                 on_changed: move |_| works.restart(),
@@ -193,20 +205,90 @@ fn WorksPanel(
     filter: String,
     video_count: usize,
     photo_count: usize,
-    bucket: String,
+    s3_status: String,
+    s3_tone: BadgeTone,
     on_filter: EventHandler<String>,
     on_edit: EventHandler<Work>,
     on_changed: EventHandler<()>,
 ) -> Element {
+    let mut selected = use_signal(|| HashSet::<i64>::new());
+    let mut confirming_delete = use_signal(|| false);
+    let ids: Vec<i64> = filtered.iter().map(|w| w.id).collect();
+    let selected_count = selected().len();
+    let all_selected = !ids.is_empty() && ids.iter().all(|id| selected().contains(id));
+    let ids_for_all = ids.clone();
+    let chosen: Vec<i64> = selected().iter().copied().collect();
+    // 每个事件闭包都要拥有自己的副本，避免 move 后重复使用同一变量。
+    let chosen_featured = chosen.clone();
+    let chosen_unfeatured = chosen.clone();
+    let chosen_delete = chosen.clone();
+
     rsx! {
         section { class: "flex flex-col gap-gutter-md",
             div { class: "flex flex-wrap items-center justify-between gap-gutter-md",
                 div { class: "flex items-center gap-gutter-sm",
-                    FilterBtn { text: format!("全部 ({})", all.len()), active: filter == "all", onclick: move |_| on_filter.call("all".into()) }
-                    FilterBtn { text: format!("视频 ({video_count})"), active: filter == "video", onclick: move |_| on_filter.call("video".into()) }
-                    FilterBtn { text: format!("照片 ({photo_count})"), active: filter == "photo", onclick: move |_| on_filter.call("photo".into()) }
+                    FilterBtn { text: format!("全部 ({})", all.len()), active: filter == "all", onclick: move |_| { selected.set(HashSet::new()); on_filter.call("all".into()); } }
+                    FilterBtn { text: format!("视频 ({video_count})"), active: filter == "video", onclick: move |_| { selected.set(HashSet::new()); on_filter.call("video".into()); } }
+                    FilterBtn { text: format!("照片 ({photo_count})"), active: filter == "photo", onclick: move |_| { selected.set(HashSet::new()); on_filter.call("photo".into()); } }
                 }
-                BadgeLabel { text: format!("S3 已连接 · {bucket}"), tone: BadgeTone::Primary }
+                BadgeLabel { text: s3_status, tone: s3_tone }
+            }
+
+            if selected_count > 0 {
+                div { class: "flex flex-wrap items-center gap-gutter-sm bg-light-surface-container-low border border-light-outline-variant rounded-lg px-gutter-md py-gutter-sm",
+                    span { class: "font-body text-body-md text-light-on-surface", "已选 {selected_count} 项" }
+                    button {
+                        r#type: "button",
+                        class: "px-gutter-sm py-gutter-xs rounded border border-light-outline-variant bg-light-surface-container-lowest font-body text-label-sm text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change",
+                        onclick: move |_| { selected.set(HashSet::new()); },
+                        "取消选择"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-gutter-sm py-gutter-xs rounded border border-light-outline-variant bg-light-surface-container-lowest font-body text-label-sm text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change",
+                        onclick: move |_| {
+                            let ids = chosen_featured.clone();
+                            spawn(async move { let _ = bulk_set_featured(ids, true).await; selected.set(HashSet::new()); on_changed.call(()); });
+                        },
+                        "批量精选"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-gutter-sm py-gutter-xs rounded border border-light-outline-variant bg-light-surface-container-lowest font-body text-label-sm text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change",
+                        onclick: move |_| {
+                            let ids = chosen_unfeatured.clone();
+                            spawn(async move { let _ = bulk_set_featured(ids, false).await; selected.set(HashSet::new()); on_changed.call(()); });
+                        },
+                        "取消精选"
+                    }
+                    if confirming_delete() {
+                        span { class: "inline-flex items-center gap-gutter-xs",
+                            button {
+                                r#type: "button",
+                                class: "px-gutter-sm py-gutter-xs rounded bg-light-error text-white font-body text-label-sm",
+                                onclick: move |_| {
+                                    let ids = chosen_delete.clone();
+                                    confirming_delete.set(false);
+                                    spawn(async move { let _ = bulk_delete_works(ids).await; selected.set(HashSet::new()); on_changed.call(()); });
+                                },
+                                "确认删除 {selected_count} 项"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-gutter-sm py-gutter-xs font-body text-label-sm text-light-on-surface-variant",
+                                onclick: move |_| confirming_delete.set(false),
+                                "取消"
+                            }
+                        }
+                    } else {
+                        button {
+                            r#type: "button",
+                            class: "px-gutter-sm py-gutter-xs rounded border border-light-outline-variant bg-light-surface-container-lowest font-body text-label-sm text-light-on-surface-variant hover:text-light-error transition-colors duration-state-change",
+                            onclick: move |_| confirming_delete.set(true),
+                            "批量删除"
+                        }
+                    }
+                }
             }
 
             div { class: "bg-light-surface-container-lowest border border-light-outline-variant rounded-lg overflow-hidden",
@@ -214,6 +296,20 @@ fn WorksPanel(
                     table { class: "w-full text-left border-collapse",
                         thead {
                             tr { class: "border-b border-light-outline-variant bg-light-surface-container-low",
+                                th { class: "py-gutter-sm px-gutter-sm sm:px-gutter-md",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: all_selected,
+                                        "aria-label": "全选本页",
+                                        oninput: move |e| {
+                                            let mut next = selected().clone();
+                                            for id in ids_for_all.clone() {
+                                                if e.checked() { next.insert(id); } else { next.remove(&id); }
+                                            }
+                                            selected.set(next);
+                                        },
+                                    }
+                                }
                                 th { class: "py-gutter-sm px-gutter-sm sm:px-gutter-md font-label text-label-sm text-light-on-surface-variant", "作品" }
                                 th { class: "py-gutter-sm px-gutter-sm sm:px-gutter-md font-label text-label-sm text-light-on-surface-variant", "类型" }
                                 th { class: "hidden sm:table-cell py-gutter-sm px-gutter-sm sm:px-gutter-md font-label text-label-sm text-light-on-surface-variant", "分类标签" }
@@ -225,7 +321,13 @@ fn WorksPanel(
                         tbody { class: "divide-y divide-light-outline-variant",
                             for w in filtered {
                                 WorkRow {
+                                    checked: selected().contains(&w.id),
                                     work: w,
+                                    on_toggle: move |(id, checked): (i64, bool)| {
+                                        let mut next = selected().clone();
+                                        if checked { next.insert(id); } else { next.remove(&id); }
+                                        selected.set(next);
+                                    },
                                     on_edit: move |work: Work| on_edit.call(work),
                                     on_changed: move |_| on_changed.call(()),
                                 }
@@ -249,7 +351,13 @@ fn FilterBtn(text: String, active: bool, onclick: EventHandler<()>) -> Element {
 }
 
 #[component]
-fn WorkRow(work: Work, on_edit: EventHandler<Work>, on_changed: EventHandler<()>) -> Element {
+fn WorkRow(
+    work: Work,
+    checked: bool,
+    on_toggle: EventHandler<(i64, bool)>,
+    on_edit: EventHandler<Work>,
+    on_changed: EventHandler<()>,
+) -> Element {
     let mut featured = use_signal(|| work.featured);
     let mut confirming = use_signal(|| false);
     let work_id = work.id;
@@ -258,6 +366,14 @@ fn WorkRow(work: Work, on_edit: EventHandler<Work>, on_changed: EventHandler<()>
     use_effect(move || featured.set(work_effect.featured));
     rsx! {
         tr { class: "hover:bg-light-surface-container-low transition-colors duration-state-change",
+            td { class: "py-gutter-sm px-gutter-sm sm:px-gutter-md",
+                input {
+                    r#type: "checkbox",
+                    checked: checked,
+                    "aria-label": "选择作品",
+                    oninput: move |e| on_toggle.call((work_id, e.checked())),
+                }
+            }
             td { class: "py-gutter-sm px-gutter-sm sm:px-gutter-md",
                 div { class: "flex items-center gap-gutter-md",
                     img { src: crate::pages::showcase::asset(&work.image), alt: "{work.title}", loading: "lazy", decoding: "async", class: "w-14 h-10 sm:w-20 sm:h-12 object-cover rounded border border-light-outline-variant shrink-0 bg-light-surface-container" }

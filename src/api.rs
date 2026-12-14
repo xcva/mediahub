@@ -169,6 +169,26 @@ pub async fn set_work_featured(id: i64, featured: bool) -> ServerFnResult<bool> 
     Ok(true)
 }
 
+#[server(prefix = "/api")]
+pub async fn bulk_set_featured(ids: Vec<i64>, featured: bool) -> ServerFnResult<usize> {
+    let state = require_auth()?;
+    let count = state
+        .db
+        .bulk_set_featured(&ids, featured)
+        .map_err(|e| ServerFnError::new(format!("批量更新展示状态失败: {e}")))?;
+    Ok(count)
+}
+
+#[server(prefix = "/api")]
+pub async fn bulk_delete_works(ids: Vec<i64>) -> ServerFnResult<usize> {
+    let state = require_auth()?;
+    let count = state
+        .db
+        .bulk_delete_works(&ids)
+        .map_err(|e| ServerFnError::new(format!("批量删除失败: {e}")))?;
+    Ok(count)
+}
+
 // ==================== 设置 ====================
 
 #[server(prefix = "/api")]
