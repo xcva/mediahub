@@ -121,7 +121,16 @@ fn main() {
                 Box::leak(format!("http://localhost/{base}").into_boxed_str());
             dioxus::fullstack::set_server_url(url);
         }
-        dioxus::web::launch::launch_cfg(App, dioxus::web::Config::default());
+
+        // 关键：给 router 注入带 prefix 的 WebHistory。
+        // Dioxus router 自身不感知 base path，会拿完整 pathname（如 /portfolio/admin）去匹配
+        // 路由表（/、/admin...），子路径下必然匹配失败而跳到 404。
+        // WebHistory 的 prefix 会在路由匹配前剥掉 /portfolio，并在导航时加回去。
+        // 不这么做的话，SSR 正常但 hydration 后「突然跳 404」。
+        let prefix = if base.is_empty() { None } else { Some(base.to_string()) };
+        let history = std::rc::Rc::new(dioxus::web::WebHistory::new(prefix, true));
+        let cfg = dioxus::web::Config::default().history(history);
+        dioxus::web::launch::launch_cfg(App, cfg);
     }
     #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
     dioxus::launch(App);

@@ -3,7 +3,7 @@
 
 # ===== 配置区（改这里即可，无需 .env）=====
 x-config:
-  # 必须与云端构建时的 BASE_PATH 完全一致：根路径留空，子路径填 /portfolio
+  # 纯运行时配置：根路径留空，子路径填 /portfolio；改后 up -d 即可，无需重建镜像
   base_path: &base_path ""
   admin_user: &admin_user "admin"
   admin_password: &admin_password "ChangeMe123!"
