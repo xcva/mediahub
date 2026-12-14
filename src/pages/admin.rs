@@ -759,7 +759,6 @@ fn StoragePanel(cfg: HashMap<String, String>) -> Element {
                 }
             } else {
                 div { class: "flex flex-col gap-gutter-md border-t border-light-outline-variant pt-gutter-md",
-                    p { class: "font-body text-label-sm text-light-error", "注意：S3 上传对接尚未实现。切换到 S3 后上传会提示不可用；配置仅作预留，请切回本地存储以正常上传。" }
                     div { class: "grid grid-cols-1 sm:grid-cols-2 gap-gutter-md",
                         Field { label: "Endpoint / 区域节点", value: endpoint(), on_input: move |v| endpoint.set(v) }
                         Field { label: "Bucket 存储桶名称", value: bucket(), on_input: move |v| bucket.set(v) }
