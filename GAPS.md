@@ -23,7 +23,7 @@
 | B3 | 不修复 | 原型自身双标题设定，单一数据源是产品化取舍，见下文判断。 |
 | B4 | 不修复 | 与设计稿行为一致，见下文判断。 |
 | D1 | 未验证 | 本地无 Docker，需在有 Docker 的机器上执行 `docker compose build`。构建链路的等价本地命令已全部通过。 |
-| D2 | 已验证 | 真实 Chromium 完成根路径与 `/portfolio/` 两套 E2E：首页 hydration、弹窗打开/ESC 关闭、登录跳转、后台面板、移动端预览入口、静态资源/字体/WASM/API 全部 200。批量上传、拖拽上传、视频真实首帧/播放与降级、种子不覆盖、上传进度、视频懒加载、批量分组、本地/S3 存储选择均做专项验证（见 D2-9~16）。 |
+| D2 | 已验证 | 真实 Chromium 完成根路径与 `/portfolio/` 两套 E2E：首页 hydration、弹窗打开/ESC 关闭、登录跳转、后台面板、移动端预览入口、静态资源/字体/WASM/API 全部 200。批量上传、拖拽上传、视频真实首帧/播放与降级、种子不覆盖、上传进度、视频懒加载、批量分组、本地/S3 存储选择、存储状态同步、一步式上传均做专项验证（见 D2-9~18）。 |
 
 ---
 
@@ -123,6 +123,11 @@
   15. 后台上传/分组逻辑清晰化（用户反馈「上传逻辑和分类逻辑优化，要清晰点」「不能快速选择图片进行批量分组」）：① 两个入口职责分明——顶栏「手动添加」（AddWorkModal，纯路径录入，删掉只填 key 不上传的误导文件框，标题/说明注明用「上传文件」传本地文件）与「上传文件」（BatchUploadModal，选/拖本地文件），文案对齐；② 新增 `bulk_set_category` API + DB 单事务方法，批量工具条加「分类标签输入 + 设为分类」按钮，选中作品可一键批量分组；③ 手动添加的 duration 不再硬编码 `02:00`。
   16. 本地存储支持（用户「添加本地存储支持」→ 明确为「后台存储方式选择」）：把原「S3 对象存储配置」面板重构为「存储配置」二选一——**本地存储**（真实可用、默认，文件存服务器 uploads 目录随数据卷持久化）与 **S3 对象存储**（配置可保存但上传对接未实现，明确标注）。新增设置 `storage_backend`（默认 local）、server fn `storage_status()` 返回本地存储真实状态（目录/文件数/占用字节），面板本地卡片显示实时状态；删除假的「测试连接·连接正常」反馈（S3 从未真正连通，不再误导）。`upload_asset` 按 `storage_backend` 分支：local 照常写 uploads；非 local 直接报明确错误，避免静默写本地却假装 S3。顺手删除失效的 `Icon::Sync`。后续用户反馈 S3 表单上方的红字警告碍眼（截图文字被选中），按用户要求删除该常驻红字；S3 表单保留可编辑、数据库配置不动，真正上传时仍由 `upload_asset` 的运行时错误明确提示。Chromium 验证：切到 S3 显示表单无红字、切回本地表单隐藏且状态同步。
   17. 存储切换状态不同步 bug（用户截图：顶栏徽章显示「本地存储·可用」但上传报「当前为 S3 模式」）：根因是切换只写了数据库、没有刷新顶栏的 settings 缓存；且 `use_signal(|| cfg.get(...))` 只在组件首次挂载读一次 cfg，缓存与数据库双重不一致。修复为单一数据源：切换按钮 await `save_settings` 成功后调用 `on_changed`（= 父组件 `settings.restart()`）刷新 cfg；StoragePanel 的 backend 只从 cfg 读取、不再本地 set；调用处用 `key="storage-{backend}"` 让组件随后端值重建、signal 重新初始化。顶栏徽章与面板同源 cfg，切换后同步刷新。
+  18. 后台上传逻辑重构（用户「上传逻辑不好用，要清晰明了」+ 审计其他后台功能）：① 顶栏「手动添加」「上传文件」两个按钮合并为单个「添加作品」；② `AddWorkModal` 重写为双 Tab（默认「上传文件」+「手动录入」）；③ 上传改为**一步式**——选/拖文件后 `upload_and_commit` 自动上传+抓帧+时长探测+直接 `bulk_create_works` 入库并关闭弹窗，删除二次「保存」按钮和 `BatchUploadModal`；上传 Tab 接受 mp4/webm/ogg/m4v；④ 顺手修审计发现的问题：作品表格「分类标签」列被挤成竖排（加 `w-24 whitespace-nowrap`、与「存储路径」列一并在 md 以下隐藏）、表头「存储位置 (S3)」改「存储路径」、DisplayPanel 保存后补 `on_changed` 刷新预览（原先保存不刷新）。
+
+  19. 分类标签下线 + 照片组两级预览（用户「分类标签没什么用，去掉」「分组照片点击之后展开缩略图显示全部，再点击就放大观看」）：① 后台作品表格「分类标签」列与批量设分类工具条、AddWorkModal/手动录入里的分类字段全部移除，`Work.category` 字段与 DB 列保留但写入空串，避免破坏历史数据；② showcase 详情弹窗派生 `(w, gallery, total, idx, current)`，多图照片先显示缩略图墙，点某张设 `photo_index` 并置 `lightbox=true` 放大，放大视图提供「‹ 全部」返回缩略图墙；单图与视频保持直接放大。注意：替换弹窗时曾误删文件末尾的 `Section` 组件，已从 `git show HEAD:src/pages/showcase.rs` 恢复。
+
+  20. 自动分片上传（用户截图 Cloudflare `413 Payload Too Large`，明确选择「自动分片上传」）：根因是 Cloudflare 免费版单请求体约 100 MB，`upload_asset` 把整个文件经 CBOR 塞进一个请求，视频稍大就被边缘节点拦截，根本到不了应用。① 新增两个 server fn：`upload_chunk(upload_id, index, total, bytes)` 把每片写到 `uploads/.chunks/<uid>/NNNNNN.part`（`upload_id` 白名单化为字母数字/-/_，防路径穿越；非 local 后端直接拒绝），`finalize_upload(upload_id, name, total)` 按序读回所有分片拼成目标文件、校验类型与总大小（视频 2 GB / 图片 12 MB）、清理临时目录，返回 `uploads/<stamp>-<stem>.<ext>`；② 前端 `upload_and_commit` 按 `CHUNK_BYTES = 8 MB` 自动判断：≤8 MB 仍走 `upload_asset` 单请求，>8 MB 逐片 `upload_chunk` 后 `finalize_upload`；8 MB 远低于反代上限且服务端 `DefaultBodyLimit` 已是 300 MB；③ 进度条改按**字节**推进（新增 `pct: Signal<usize>`，每片上传后按 `已发字节/总字节` 更新），大文件每片都会推进进度，不再像以前那样整文件完成才跳一格；当前阶段文案显示「上传分片 i/n」；④ `upload_id` 用浏览器 `crypto.randomUUID()`（回退时间戳+随机数），既避免会话间覆盖，也让位于公开 `/uploads` 下的临时分片目录不可猜。服务端/客户端 check 与 release 构建通过。Chromium 端到端验证（本地 8899 /portfolio 子路径）：10.7 MB 图片录到「上传分片 1/2」且作品数 12→13，服务器落盘 11,224,606 字节与源文件一致、`.chunks` 已清空；5 MB 小图无分片日志、走单请求；9 MB WebM 录到「上传分片 1/2 → 2/2 → 合并分片 → 正在写入作品集」且作品数 13→15。多图弹窗：点卡片出现「共 3 张 · 点击缩略图放大观看」缩略图墙，点第 2 张进入放大视图并出现「‹ 全部」，点返回回到缩略图墙。**部署坑**：`cargo build --release` 不会刷新客户端产物，必须先 `dx build --platform web --release --no-default-features --features web`，再把 `target/dx/mediahub/release/web/public` 复制到 `target/release/public`，最后重新 `cargo build --release`，否则 SSR 仍引用旧 hash 的 wasm/JS。
 
 ---
 

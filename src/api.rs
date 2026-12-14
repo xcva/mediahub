@@ -303,6 +303,122 @@ pub async fn upload_asset(name: String, bytes: Vec<u8>) -> ServerFnResult<String
     Ok(format!("uploads/{file_name}"))
 }
 
+/// 分片上传：把一片写入临时目录。upload_id 由客户端生成，服务端只作安全化处理。
+/// 每片请求体远小于反代上限（如 Cloudflare 100MB），绕过 413。
+#[server(prefix = "/api")]
+pub async fn upload_chunk(
+    upload_id: String,
+    index: usize,
+    total: usize,
+    bytes: Vec<u8>,
+) -> ServerFnResult<bool> {
+    let state = require_auth()?;
+    // 存储后端校验：非本地模式直接拒绝，避免数据落到意料之外的地方。
+    let backend = state
+        .db
+        .get_setting("storage_backend")
+        .map_err(|e| ServerFnError::new(format!("读取存储配置失败: {e}")))?
+        .unwrap_or_else(|| "local".into());
+    if backend != "local" {
+        return Err(ServerFnError::new(
+            "当前为 S3 模式，但 S3 上传尚未接入；请切回本地存储后再上传。",
+        ));
+    }
+    if bytes.is_empty() || index >= total || total == 0 {
+        return Err(ServerFnError::new("分片参数无效"));
+    }
+    // upload_id 只允许字母数字/连字符，防止路径穿越。
+    let uid: String = upload_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    if uid.is_empty() {
+        return Err(ServerFnError::new("上传标识无效"));
+    }
+    let dir = state.cfg.upload_dir.join(".chunks").join(&uid);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| ServerFnError::new(format!("创建分片目录失败: {e}")))?;
+    let part = dir.join(format!("{index:06}.part"));
+    tokio::fs::write(&part, &bytes)
+        .await
+        .map_err(|e| ServerFnError::new(format!("保存分片失败: {e}")))?;
+    Ok(true)
+}
+
+/// 完成分片上传：按序拼接所有分片为最终文件，返回可给 asset() 用的相对路径。
+#[server(prefix = "/api")]
+pub async fn finalize_upload(
+    upload_id: String,
+    name: String,
+    total: usize,
+) -> ServerFnResult<String> {
+    let state = require_auth()?;
+    if total == 0 {
+        return Err(ServerFnError::new("分片数量无效"));
+    }
+    let ext = std::path::Path::new(&name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_video = matches!(ext.as_str(), "mp4" | "webm" | "ogg" | "m4v");
+    if !is_video && !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif") {
+        return Err(ServerFnError::new("不支持的文件类型"));
+    }
+    let max_bytes = if is_video { 2 * 1024 * 1024 * 1024 } else { 12 * 1024 * 1024 };
+    let uid: String = upload_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let dir = state.cfg.upload_dir.join(".chunks").join(&uid);
+
+    let stem: String = std::path::Path::new(&name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("upload")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let stem = if stem.is_empty() { "upload".to_string() } else { stem };
+    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
+    let file_name = format!("{stamp}-{stem}.{ext}");
+    let out_path = state.cfg.upload_dir.join(&file_name);
+
+    use tokio::io::AsyncWriteExt;
+    let mut out = tokio::fs::File::create(&out_path)
+        .await
+        .map_err(|e| ServerFnError::new(format!("创建目标文件失败: {e}")))?;
+    let mut written = 0u64;
+    for i in 0..total {
+        let part = dir.join(format!("{i:06}.part"));
+        let data = tokio::fs::read(&part)
+            .await
+            .map_err(|e| ServerFnError::new(format!("读取分片 {i} 失败: {e}")))?;
+        written += data.len() as u64;
+        if written > max_bytes {
+            let _ = tokio::fs::remove_file(&out_path).await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return Err(ServerFnError::new(if is_video {
+                "视频不能超过 2 GB"
+            } else {
+                "图片不能超过 12 MB"
+            }));
+        }
+        out.write_all(&data)
+            .await
+            .map_err(|e| ServerFnError::new(format!("写入文件失败: {e}")))?;
+    }
+    out.flush()
+        .await
+        .map_err(|e| ServerFnError::new(format!("刷新文件失败: {e}")))?;
+    drop(out);
+    // 清理该上传的临时分片目录。
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+
+    Ok(format!("uploads/{file_name}"))
+}
+
 /// 公开页只需要少量展示设置（无需登录）
 /// 本地存储真实状态：上传目录、文件数、占用字节。供后台存储面板展示，不依赖假数据。
 #[server(prefix = "/api")]

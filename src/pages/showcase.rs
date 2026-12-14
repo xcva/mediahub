@@ -68,6 +68,8 @@ pub fn Showcase() -> Element {
     let mut selected = use_signal(|| None::<Work>);
     let mut photo_index = use_signal(|| 0usize);
     let mut photo_dir = use_signal(|| "next");
+    // 预览两级：false = 缩略图墙（该作品所有图片），true = 放大观看单张。
+    let mut lightbox = use_signal(|| false);
 
     // ESC 关闭弹窗：注册一次全局 keydown，按下 Escape 时点击弹窗关闭按钮。
     // 只在客户端生效（SSR 下 document::eval 是空操作）。
@@ -179,7 +181,7 @@ pub fn Showcase() -> Element {
         let total = gallery.len();
         let idx = if total == 0 { 0 } else { photo_index() % total };
         let current = gallery.get(idx).cloned().unwrap_or_else(|| w.image.clone());
-        (w, total, idx, current)
+        (w, gallery, total, idx, current)
     });
 
     // 浏览器标签显示作品集所有者名称，与后台「展示名称」同步。
@@ -217,6 +219,7 @@ pub fn Showcase() -> Element {
                         works: videos.clone(),
                         on_open: move |w: Work| {
                             photo_index.set(0);
+                            lightbox.set(true); // 视频单媒体，直接放大
                             selected.set(Some(w));
                         },
                     }
@@ -229,6 +232,8 @@ pub fn Showcase() -> Element {
                         works: photos.clone(),
                         on_open: move |w: Work| {
                             photo_index.set(0);
+                            // 多图先展示缩略图墙，单图直接放大。
+                            lightbox.set(w.gallery().len() <= 1);
                             selected.set(Some(w));
                         },
                     }
@@ -248,8 +253,8 @@ pub fn Showcase() -> Element {
             }
         }
 
-        // 详情弹窗：只保留媒体本身（视频播放器 / 照片组切换），不显示任何介绍文字
-        if let Some((w, total, idx, current)) = modal {
+        // 详情弹窗：多图照片先看缩略图墙，点缩略图再放大；视频/单图直接放大。
+        if let Some((w, gallery, total, idx, current)) = modal {
             div {
                 class: "fixed inset-0 z-50 flex items-center justify-center p-gutter-sm sm:p-gutter-lg bg-black/30 backdrop-blur-sm sm:backdrop-blur-md",
                 onclick: move |_| selected.set(None),
@@ -257,20 +262,25 @@ pub fn Showcase() -> Element {
                     class: "relative w-full max-w-4xl max-h-[90vh] overflow-y-auto bg-transparent mh-modal-in",
                     "data-preview-panel": "1",
                     onclick: move |e: Event<MouseData>| e.stop_propagation(),
-                    button {
-                        r#type: "button",
-                        class: "absolute left-gutter-xs sm:left-gutter-sm top-gutter-xs sm:top-gutter-sm z-10 inline-flex items-center justify-center gap-1 px-gutter-xs sm:px-gutter-sm py-0.5 sm:py-gutter-xs text-white/90 hover:text-white drop-shadow-md transition-colors duration-state-change font-label text-label-sm",
-                        "aria-label": "全屏预览",
-                        onclick: move |_| {
-                            let _ = dioxus::document::eval(
-                                "(()=>{const el=document.querySelector('[data-preview-panel]'); \
-                                 if(!el)return; \
-                                 if(document.fullscreenElement){document.exitFullscreen();} \
-                                 else if(el.requestFullscreen){el.requestFullscreen();}})()",
-                            );
-                        },
-                        "全屏"
+
+                    // 放大视图时才提供全屏按钮
+                    if lightbox() {
+                        button {
+                            r#type: "button",
+                            class: "absolute left-gutter-xs sm:left-gutter-sm top-gutter-xs sm:top-gutter-sm z-10 inline-flex items-center justify-center gap-1 px-gutter-xs sm:px-gutter-sm py-0.5 sm:py-gutter-xs text-white/90 hover:text-white drop-shadow-md transition-colors duration-state-change font-label text-label-sm",
+                            "aria-label": "全屏预览",
+                            onclick: move |_| {
+                                let _ = dioxus::document::eval(
+                                    "(()=>{const el=document.querySelector('[data-preview-panel]'); \
+                                     if(!el)return; \
+                                     if(document.fullscreenElement){document.exitFullscreen();} \
+                                     else if(el.requestFullscreen){el.requestFullscreen();}})()",
+                                );
+                            },
+                            "全屏"
+                        }
                     }
+                    // 关闭按钮（两种视图都有）；多图缩略图墙时关闭整个预览。
                     button {
                         r#type: "button",
                         class: "absolute right-gutter-xs sm:right-gutter-sm top-gutter-xs sm:top-gutter-sm z-10 inline-flex items-center justify-center w-9 h-9 text-white/90 hover:text-white drop-shadow-md transition-colors duration-state-change",
@@ -279,39 +289,70 @@ pub fn Showcase() -> Element {
                         onclick: move |_| selected.set(None),
                         {icon(Icon::Close, "w-5 h-5")}
                     }
-                    div { class: "relative w-full aspect-video flex items-center justify-center overflow-hidden", "data-photo-frame": "1",
-                        if w.media_type == "video" {
-                            video {
-                                "data-video-preview": "1",
-                                src: asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key }),
-                                poster: asset(&w.image),
-                                controls: true,
-                                autoplay: true,
-                                playsinline: true,
-                                preload: "metadata",
-                                class: "w-full h-full object-contain",
+
+                    if !lightbox() && w.media_type == "photo" && total > 1 {
+                        // ===== 缩略图墙：显示全部，点某张放大 =====
+                        div { class: "bg-light-surface-container-lowest/95 rounded-lg p-gutter-md sm:p-gutter-lg",
+                            h3 { class: "font-title text-title-md text-light-on-surface pb-gutter-sm border-b border-light-outline-variant", "{w.title}" }
+                            p { class: "font-body text-label-sm text-light-on-surface-variant py-gutter-sm", "共 {total} 张 · 点击缩略图放大观看" }
+                            div { class: "grid grid-cols-3 sm:grid-cols-4 gap-gutter-xs sm:gap-gutter-sm py-gutter-sm",
+                                for (i, p) in gallery.iter().enumerate() {
+                                    button {
+                                        r#type: "button",
+                                        class: "relative aspect-square rounded-md overflow-hidden border border-light-outline-variant bg-light-surface-container hover:border-light-primary transition-colors duration-state-change",
+                                        onclick: move |_| { photo_index.set(i); lightbox.set(true); },
+                                        img { src: asset(p), alt: "{w.title} {i+1}", loading: "lazy", decoding: "async", class: "w-full h-full object-cover" }
+                                        span { class: "absolute left-1 top-1 px-1 rounded bg-light-on-background/70 text-white font-label text-label-sm", "{i + 1}" }
+                                    }
+                                }
                             }
-                        } else {
-                            img { src: asset(&current), alt: "{w.title}", class: "w-full h-full object-contain" }
                         }
+                    } else {
+                        // ===== 放大视图 =====
+                        // 多图时提供「返回缩略图」按钮
                         if w.media_type == "photo" && total > 1 {
                             button {
                                 r#type: "button",
-                                class: "absolute left-gutter-xs sm:left-gutter-sm top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-12 h-12 text-5xl leading-none select-none text-white/90 hover:text-white drop-shadow-md transition-colors duration-state-change",
-                                "aria-label": "上一张",
-                                onclick: move |_| { photo_dir.set("prev"); photo_index.set((photo_index() + total - 1) % total); },
-                                "‹"
+                                class: "absolute left-gutter-xs sm:left-20 top-gutter-xs sm:top-gutter-sm z-10 inline-flex items-center justify-center gap-1 px-gutter-xs sm:px-gutter-sm py-0.5 sm:py-gutter-xs text-white/90 hover:text-white drop-shadow-md transition-colors duration-state-change font-label text-label-sm",
+                                "aria-label": "返回缩略图",
+                                onclick: move |_| lightbox.set(false),
+                                "‹ 全部"
                             }
-                            button {
-                                r#type: "button",
-                                class: "absolute right-gutter-xs sm:right-gutter-sm top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-12 h-12 text-5xl leading-none select-none text-white/90 hover:text-white drop-shadow-md transition-colors duration-state-change",
-                                "aria-label": "下一张",
-                                onclick: move |_| { photo_dir.set("next"); photo_index.set((photo_index() + 1) % total); },
-                                "›"
+                        }
+                        div { class: "relative w-full aspect-video flex items-center justify-center overflow-hidden", "data-photo-frame": "1",
+                            if w.media_type == "video" {
+                                video {
+                                    "data-video-preview": "1",
+                                    src: asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key }),
+                                    poster: asset(&w.image),
+                                    controls: true,
+                                    autoplay: true,
+                                    playsinline: true,
+                                    preload: "metadata",
+                                    class: "w-full h-full object-contain",
+                                }
+                            } else {
+                                img { src: asset(&current), alt: "{w.title}", class: "w-full h-full object-contain" }
                             }
-                            div { class: "absolute bottom-gutter-sm left-1/2 -translate-x-1/2 flex items-center gap-1.5",
-                                for i in 0..total {
-                                    span { class: if i == idx { "w-2 h-2 rounded-full bg-light-primary" } else { "w-2 h-2 rounded-full bg-light-surface-container-lowest/60" } }
+                            if w.media_type == "photo" && total > 1 {
+                                button {
+                                    r#type: "button",
+                                    class: "absolute left-gutter-xs sm:left-gutter-sm top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-12 h-12 text-5xl leading-none select-none text-white/90 hover:text-white drop-shadow-md transition-colors duration-state-change",
+                                    "aria-label": "上一张",
+                                    onclick: move |_| { photo_dir.set("prev"); photo_index.set((photo_index() + total - 1) % total); },
+                                    "‹"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "absolute right-gutter-xs sm:right-gutter-sm top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-12 h-12 text-5xl leading-none select-none text-white/90 hover:text-white drop-shadow-md transition-colors duration-state-change",
+                                    "aria-label": "下一张",
+                                    onclick: move |_| { photo_dir.set("next"); photo_index.set((photo_index() + 1) % total); },
+                                    "›"
+                                }
+                                div { class: "absolute bottom-gutter-sm left-1/2 -translate-x-1/2 flex items-center gap-1.5",
+                                    for i in 0..total {
+                                        span { class: if i == idx { "w-2 h-2 rounded-full bg-light-primary" } else { "w-2 h-2 rounded-full bg-light-surface-container-lowest/60" } }
+                                    }
                                 }
                             }
                         }
@@ -321,7 +362,6 @@ pub fn Showcase() -> Element {
         }
     }
 }
-
 #[component]
 fn Section(
     id: &'static str,
@@ -405,10 +445,7 @@ fn Section(
                                 img { src: asset(&w.image), alt: "{w.title}", loading: "lazy", decoding: "async", class: "mh-card-img w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter" }
                             }
                         }
-                        div { class: "flex items-baseline justify-between gap-gutter-sm",
-                            h3 { class: "font-title text-label-lg sm:text-title-md text-light-on-surface group-hover:text-light-primary transition-colors duration-state-change", "{w.title}" }
-                            span { class: "font-label text-label-sm shrink-0", class: if tone == BadgeTone::Primary { "text-light-primary" } else { "text-light-secondary" }, "{w.category}" }
-                        }
+                        h3 { class: "font-title text-label-lg sm:text-title-md text-light-on-surface group-hover:text-light-primary transition-colors duration-state-change", "{w.title}" }
                         p { class: "font-body text-label-sm sm:text-body-md text-light-on-surface-variant", "{w.specs} · {w.year}" }
                     }
                 }
