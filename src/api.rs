@@ -150,6 +150,16 @@ pub async fn update_work(work: Work) -> ServerFnResult<bool> {
 }
 
 #[server(prefix = "/api")]
+pub async fn bulk_create_works(works: Vec<Work>) -> ServerFnResult<usize> {
+    let state = require_auth()?;
+    let count = state
+        .db
+        .bulk_create_works(&works)
+        .map_err(|e| ServerFnError::new(format!("批量创建作品失败: {e}")))?;
+    Ok(count)
+}
+
+#[server(prefix = "/api")]
 pub async fn delete_work(id: i64) -> ServerFnResult<bool> {
     let state = require_auth()?;
     state
@@ -221,19 +231,24 @@ pub async fn upload_asset(name: String, bytes: Vec<u8>) -> ServerFnResult<String
     if bytes.is_empty() {
         return Err(ServerFnError::new("文件为空"));
     }
-    // 单张图片限制 12 MB，避免超大请求占满内存/磁盘
-    if bytes.len() > 12 * 1024 * 1024 {
-        return Err(ServerFnError::new("图片不能超过 12 MB"));
-    }
-
     let ext = std::path::Path::new(&name)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif") {
+    let is_video = matches!(ext.as_str(), "mp4" | "webm" | "ogg" | "m4v");
+    // 图片 12 MB，视频 256 MB：视频通过 CBOR 上传，限制比图片宽松。
+    let max_bytes = if is_video { 256 * 1024 * 1024 } else { 12 * 1024 * 1024 };
+    if bytes.len() > max_bytes {
+        return Err(ServerFnError::new(if is_video {
+            "视频不能超过 256 MB"
+        } else {
+            "图片不能超过 12 MB"
+        }));
+    }
+    if !is_video && !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif") {
         return Err(ServerFnError::new(
-            "仅支持 jpg / png / webp / gif / avif 图片",
+            "仅支持 jpg / png / webp / gif / avif 图片，或 mp4 / webm / ogg / m4v 视频",
         ));
     }
 

@@ -1,11 +1,13 @@
 //! 后台管理页：作品管理 / 基础信息 / 展示设置 / S3 配置。
 //! 数据全部落 SQLite，修改实时反映到公开页。
 use crate::api::{
-    bulk_delete_works, bulk_set_featured, check_auth, create_work, delete_work, get_settings,
+    bulk_create_works, bulk_delete_works, bulk_set_featured, check_auth, create_work, delete_work,
+    get_settings,
     list_works, logout, save_settings, set_work_featured, update_work, upload_asset,
 };
 use crate::components::{icon, BadgeLabel, BadgeTone, Icon};
 use crate::models::Work;
+use dioxus::html::HasFileData;
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -36,6 +38,7 @@ pub fn AdminPage() -> Element {
     let mut panel = use_signal(|| Panel::Works);
     let mut filter = use_signal(|| "all".to_string());
     let mut show_add = use_signal(|| false);
+    let mut show_batch = use_signal(|| false);
     let mut editing = use_signal(|| None::<Work>);
     let mut works = use_server_future(|| list_works(false))?;
     let mut settings = use_server_future(|| get_settings())?;
@@ -72,6 +75,15 @@ pub fn AdminPage() -> Element {
     let photo_count = all.iter().filter(|w| w.media_type == "photo").count();
     let featured_count = all.iter().filter(|w| w.featured).count();
     let avatar = cfg.get("avatar").cloned().unwrap_or_else(|| "assets/img/avatar.jpg".into());
+    // 后台保存头像后 settings 会重新拉取；这里读取信号本身，图标即时同步。
+    let icon_settings = settings;
+    use_effect(move || {
+        let icon = icon_settings()
+            .and_then(|r| r.as_ref().ok().cloned())
+            .and_then(|cfg| cfg.get("avatar").cloned())
+            .unwrap_or_else(|| "assets/img/avatar.jpg".to_string());
+        crate::pages::showcase::sync_favicon(&icon);
+    });
     let owner = cfg.get("display_name").cloned().unwrap_or_else(|| "YourName".into());
     let page_title = format!("{} 的作品集", owner);
 
@@ -138,6 +150,12 @@ pub fn AdminPage() -> Element {
                             span { "预览作品集" }
                         }
                         button {
+                            class: "inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-xs rounded border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-body text-label-lg hover:border-light-primary transition-colors duration-state-change",
+                            onclick: move |_| show_batch.set(true),
+                            {icon(Icon::CloudUpload, "w-5 h-5")}
+                            span { "批量上传" }
+                        }
+                        button {
                             class: "inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:bg-light-primary-container transition-colors duration-state-change",
                             onclick: move |_| show_add.set(true),
                             {icon(Icon::Add, "w-5 h-5")}
@@ -170,6 +188,13 @@ pub fn AdminPage() -> Element {
             AddWorkModal {
                 on_close: move |_| show_add.set(false),
                 on_added: move |_| { show_add.set(false); works.restart(); },
+            }
+        }
+
+        if show_batch() {
+            BatchUploadModal {
+                on_close: move |_| show_batch.set(false),
+                on_added: move |_| { show_batch.set(false); works.restart(); },
             }
         }
 
@@ -901,6 +926,188 @@ fn AddWorkModal(on_close: EventHandler<()>, on_added: EventHandler<()>) -> Eleme
                     div { class: "flex items-center justify-end gap-gutter-sm border-t border-light-outline-variant pt-gutter-md",
                         button { r#type: "button", class: "px-gutter-md py-gutter-xs rounded border border-light-outline-variant text-light-on-surface-variant hover:text-light-on-surface font-body text-label-lg", onclick: move |_| on_close.call(()), "取消" }
                         button { r#type: "submit", class: "px-gutter-md py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-lg", "添加作品" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 读取已上传视频的真实时长（浏览器解码 metadata），格式化为 mm:ss。
+async fn probe_video_duration(path: &str) -> String {
+    let url = crate::pages::showcase::asset(path);
+    // eval 的返回值要用 .await（join）读取，而不是 recv（recv 是 dioxus.send 的通道）。
+    let js = format!(
+        "const d=await new Promise(res=>{{const v=document.createElement('video');\
+         v.preload='metadata';v.src={:?};\
+         v.onloadedmetadata=()=>res(Math.round(v.duration||0));\
+         v.onerror=()=>res(0);setTimeout(()=>res(0),5000);}});return d;",
+        url
+    );
+    let value = dioxus::document::eval(&js)
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    let secs = value.as_f64().unwrap_or(0.0);
+    let secs = secs.max(0.0) as u64;
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+/// 共享的文件处理：选择框与拖拽区都走这里，标题默认取文件名（去掉扩展名）。
+async fn upload_batch_files(
+    files: Vec<dioxus::html::FileData>,
+    category: String,
+    mut uploading: Signal<bool>,
+    mut done: Signal<usize>,
+    mut pending: Signal<Vec<Work>>,
+    mut err: Signal<Option<String>>,
+) {
+    if files.is_empty() {
+        return;
+    }
+    uploading.set(true);
+    err.set(None);
+    done.set(0);
+    let mut ready = Vec::new();
+    let total = files.len();
+    for (i, file) in files.into_iter().enumerate() {
+        let name = file.name();
+        match file.read_bytes().await {
+            Ok(bytes) => match upload_asset(name.clone(), bytes.to_vec()).await {
+                Ok(path) => {
+                    let title = name
+                        .rsplit_once('.')
+                        .map(|(s, _)| s.to_string())
+                        .unwrap_or_else(|| name.clone());
+                    let lower = name.to_ascii_lowercase();
+                    let is_video = lower.ends_with(".mp4")
+                        || lower.ends_with(".webm")
+                        || lower.ends_with(".ogg")
+                        || lower.ends_with(".m4v");
+                    let duration = if is_video {
+                        probe_video_duration(&path).await
+                    } else {
+                        "—".into()
+                    };
+                    ready.push(Work {
+                        id: 0,
+                        title: title.clone(),
+                        full_title: title,
+                        media_type: if is_video { "video" } else { "photo" }.into(),
+                        category: category.clone(),
+                        year: String::new(),
+                        duration,
+                        specs: "—".into(),
+                        desc: String::new(),
+                        // 视频本身同时作为封面与播放源；展示页会优先用视频首帧预览。
+                        image: path.clone(),
+                        images: if is_video { String::new() } else { path.clone() },
+                        s3_key: path,
+                        featured: true,
+                        sort_order: 999,
+                    });
+                    done.set(i + 1);
+                }
+                Err(e) => {
+                    err.set(Some(e.to_string()));
+                    break;
+                }
+            },
+            Err(e) => {
+                err.set(Some(format!("读取文件失败：{e}")));
+                break;
+            }
+        }
+    }
+    if ready.len() == total {
+        pending.set(ready);
+    }
+    uploading.set(false);
+}
+
+#[component]
+fn BatchUploadModal(on_close: EventHandler<()>, on_added: EventHandler<()>) -> Element {
+    let mut category = use_signal(|| String::new());
+    let pending = use_signal(|| Vec::<Work>::new());
+    let uploading = use_signal(|| false);
+    let mut saving = use_signal(|| false);
+    let mut done = use_signal(|| 0usize);
+    let mut err = use_signal(|| None::<String>);
+    let mut dragging = use_signal(|| false);
+
+    rsx! {
+        div { class: "fixed inset-0 z-50 bg-light-on-surface/50 flex items-center justify-center p-gutter-sm sm:p-gutter-lg",
+            onclick: move |_| on_close.call(()),
+            div { class: "w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md sm:p-gutter-lg flex flex-col gap-gutter-md shadow-xl",
+                onclick: move |e: Event<MouseData>| e.stop_propagation(),
+                div { class: "flex items-center justify-between pb-gutter-sm border-b border-light-outline-variant",
+                    h3 { class: "font-title text-title-md", "批量上传媒体" }
+                    button { class: "p-gutter-xs rounded text-light-on-surface-variant hover:text-light-on-surface", onclick: move |_| on_close.call(()), {icon(Icon::Close, "w-5 h-5")} }
+                }
+                form { class: "flex flex-col gap-gutter-lg", onsubmit: move |e| {
+                    e.prevent_default();
+                    let works = pending();
+                    if works.is_empty() {
+                        err.set(Some("请先选择要上传的照片".to_string()));
+                        return;
+                    }
+                    saving.set(true);
+                    spawn(async move {
+                        match bulk_create_works(works).await {
+                            Ok(n) => { done.set(n); on_added.call(()); }
+                            Err(e) => err.set(Some(e.to_string())),
+                        }
+                        saving.set(false);
+                    });
+                },
+                    div { class: "flex flex-col gap-gutter-sm",
+                        span { class: "font-label text-label-sm text-light-on-surface-variant", "统一分类（可选）" }
+                        Field { label: "分类标签", value: category(), on_input: move |v| category.set(v) }
+                    }
+
+                    div { class: "flex flex-col gap-gutter-sm border-t border-light-outline-variant pt-gutter-md",
+                        span { class: "font-label text-label-sm text-light-on-surface-variant", "拖拽或选择图片 / 视频（可多选）" }
+                        div {
+                            class: if dragging() { "flex flex-col items-center justify-center gap-gutter-xs rounded-lg border-2 border-dashed border-light-primary bg-light-primary-container text-light-on-primary-container px-gutter-md py-gutter-lg text-center transition-colors duration-state-change" } else { "flex flex-col items-center justify-center gap-gutter-xs rounded-lg border-2 border-dashed border-light-outline-variant bg-light-surface-container-low text-light-on-surface-variant px-gutter-md py-gutter-lg text-center transition-colors duration-state-change" },
+                            ondragover: move |e: DragEvent| { e.prevent_default(); dragging.set(true); },
+                            ondragleave: move |_| dragging.set(false),
+                            ondrop: move |e: DragEvent| {
+                                e.prevent_default();
+                                dragging.set(false);
+                                let files = e.files();
+                                let cat = category();
+                                spawn(async move { upload_batch_files(files, cat, uploading, done, pending, err).await; });
+                            },
+                            {icon(Icon::CloudUpload, "w-8 h-8")}
+                            p { class: "font-body text-body-md", "把图片拖到这里" }
+                            label { class: "inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-body text-label-lg hover:border-light-primary cursor-pointer",
+                                "或点击选择文件"
+                                input {
+                                    r#type: "file", accept: "image/*,video/mp4,video/webm,video/ogg", multiple: true, class: "sr-only",
+                                    disabled: uploading() || saving(),
+                                    onchange: move |e: Event<FormData>| {
+                                        let files = e.files();
+                                        let cat = category();
+                                        spawn(async move { upload_batch_files(files, cat, uploading, done, pending, err).await; });
+                                    },
+                                }
+                            }
+                        }
+                        p { class: "font-body text-label-sm text-light-on-surface-variant",
+                            "图片生成照片作品，视频生成视频作品；标题默认取文件名，视频时长自动读取。"
+                        }
+                        if uploading() { p { class: "font-body text-body-md text-light-primary", "已上传 {done()} 个文件，正在处理…" } }
+                        if !uploading() && pending().len() > 0 { p { class: "font-body text-body-md text-light-primary", "已就绪 {pending().len()} 个作品，点击「保存到作品集」完成。" } }
+                    }
+
+                    if let Some(e) = err() { p { class: "text-light-error font-body text-body-md", "{e}" } }
+                    div { class: "flex items-center justify-end gap-gutter-sm border-t border-light-outline-variant pt-gutter-md",
+                        button { r#type: "button", class: "px-gutter-md py-gutter-xs rounded border border-light-outline-variant text-light-on-surface-variant hover:text-light-on-surface font-body text-label-lg", onclick: move |_| on_close.call(()), "取消" }
+                        button {
+                            r#type: "submit",
+                            disabled: uploading() || saving() || pending().is_empty(),
+                            class: if uploading() || saving() || pending().is_empty() { "px-gutter-md py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-lg disabled:opacity-60" } else { "px-gutter-md py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:bg-light-primary-container" },
+                            if saving() { "正在保存…" } else { "保存到作品集" }
+                        }
                     }
                 }
             }

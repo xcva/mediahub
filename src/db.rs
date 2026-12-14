@@ -87,6 +87,24 @@ impl Database {
         Ok(conn.last_insert_rowid())
     }
 
+    /// 批量创建作品，单事务提交，返回实际插入行数。
+    pub fn bulk_create_works(&self, works: &[Work]) -> SqlResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut created = 0usize;
+        for w in works {
+            tx.execute(
+                "INSERT INTO works(title,full_title,media_type,category,year,duration,specs,description,image,images,s3_key,featured,sort_order)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![w.title, w.full_title, w.media_type, w.category, w.year, w.duration, w.specs,
+                        w.desc, w.image, w.images, w.s3_key, w.featured as i32, w.sort_order],
+            )?;
+            created += 1;
+        }
+        tx.commit()?;
+        Ok(created)
+    }
+
     pub fn update_work(&self, w: &Work) -> SqlResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

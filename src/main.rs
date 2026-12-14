@@ -95,12 +95,12 @@ async fn main() {
         .await
         .expect("创建上传目录失败");
     let uploads = tower_http::services::ServeDir::new(cfg.upload_dir.clone());
-    // 图片通过 server function 以 CBOR 上传，放宽默认 2 MB 请求体限制；
-    // 单张大小仍在 upload_asset 中限制为 12 MB。
+    // 媒体通过 server function 以 CBOR 上传，放宽默认 2 MB 请求体限制；
+    // 图片单张 12 MB、视频 256 MB 的具体校验在 upload_asset 中。
     let app_router: axum::Router = axum::Router::new()
         .nest_service("/uploads", uploads)
         .serve_dioxus_application(serve_cfg, App)
-        .layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024));
+        .layer(axum::extract::DefaultBodyLimit::max(300 * 1024 * 1024));
 
     // 子路径：把整个应用（含 API / 静态资源 / SSR）nest 到 BASE_PATH 下，
     // 与 DIOXUS_ASSET_ROOT 保持一致。同时兼顾带/不带尾斜杠两种访问。

@@ -3,14 +3,13 @@ use dioxus::prelude::*;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
-    Play, Close, Pause, PhotoLibrary, Badge, Tune, CloudUpload,
+    Play, Close, PhotoLibrary, Badge, Tune, CloudUpload,
     Visibility, Add, Sync, Lock, Logout,
 }
 
 pub fn icon(name: Icon, class: &str) -> Element {
     let (path, fill) = match name {
         Icon::Play => ("M8 5v14l11-7z", true),
-        Icon::Pause => ("M6 5h4v14H6zm8 0h4v14h-4z", true),
         Icon::Close => ("M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z", true),
         Icon::PhotoLibrary => ("M22 16V4c0-1.1-.9-2-2-2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2zM11 12l2.5 3.01L16 11l6 8H4l5-5.5 2 2zM2 6v14c0 1.1.9 2 2 2h14v-2H4V6H2z", true),
         Icon::Badge => ("M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm-8 6c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm6 8H6v-1c0-2 4-3 6-3s6 1 6 3v1z", true),

@@ -34,6 +34,18 @@ pub(crate) fn runtime_base_path() -> String {
     .clone()
 }
 
+/// 把浏览器标签图标同步为当前头像。SSR 下 eval 是空操作，客户端即时生效。
+pub(crate) fn sync_favicon(avatar: &str) {
+    let url = asset(avatar);
+    let js = format!(
+        "(()=>{{let u={:?};let l=document.getElementById('mh-favicon');\
+         if(l){{l.href=u;}}else{{l=document.createElement('link');l.id='mh-favicon';\
+         l.rel='icon';l.href=u;document.head.appendChild(l);}}}})()",
+        url
+    );
+    let _ = dioxus::document::eval(&js);
+}
+
 /// 静态资源 URL：带运行时 BASE_PATH 前缀。
 pub fn asset(path: &str) -> String {
     if path.starts_with("http://") || path.starts_with("https://") {
@@ -54,7 +66,6 @@ pub fn Showcase() -> Element {
     let works_future = use_server_future(|| list_works(true))?;
     let settings_future = use_server_future(|| public_settings())?;
     let mut selected = use_signal(|| None::<Work>);
-    let mut playing = use_signal(|| true);
     let mut photo_index = use_signal(|| 0usize);
     let mut photo_dir = use_signal(|| "next");
 
@@ -110,16 +121,14 @@ pub fn Showcase() -> Element {
 
     // 浏览器标签 favicon 跟随后台头像：SSR 使用模板里的默认头像，
     // 客户端拿到设置后即时改写 <link rel="icon">，无需刷新。
-    let favicon = asset(&avatar);
+    // 直接读取 server future 信号，设置重新拉取后标签图标才会跟着变。
+    let icon_settings = settings_future;
     use_effect(move || {
-        let url = favicon.clone();
-        let js = format!(
-            "(()=>{{let u={:?};let l=document.getElementById('mh-favicon');\
-             if(l){{l.href=u;}}else{{l=document.createElement('link');l.id='mh-favicon';\
-             l.rel='icon';l.href=u;document.head.appendChild(l);}}}})()",
-            url
-        );
-        let _ = dioxus::document::eval(&js);
+        let icon = icon_settings()
+            .and_then(|r| r.as_ref().ok().cloned())
+            .and_then(|cfg| cfg.get("avatar").cloned())
+            .unwrap_or_else(|| "assets/img/avatar.jpg".to_string());
+        sync_favicon(&icon);
     });
 
     let videos: Vec<Work> = works.iter().filter(|w| w.media_type == "video").cloned().collect();
@@ -232,20 +241,18 @@ pub fn Showcase() -> Element {
                         {icon(Icon::Close, "w-5 h-5")}
                     }
                     div { class: "relative w-full aspect-video flex items-center justify-center overflow-hidden", "data-photo-frame": "1",
-                        img { src: asset(&current), alt: "{w.title}", class: "w-full h-full object-contain" }
                         if w.media_type == "video" {
-                            div { class: "absolute inset-x-0 bottom-0 px-gutter-md py-gutter-sm bg-light-on-background/85 flex items-center gap-gutter-md",
-                                button {
-                                    r#type: "button",
-                                    class: "inline-flex items-center justify-center w-8 h-8 rounded-full bg-light-primary text-light-on-primary",
-                                    "aria-label": "播放或暂停",
-                                    onclick: move |_| playing.set(!playing()),
-                                    {icon(if playing() { Icon::Pause } else { Icon::Play }, "w-4 h-4")}
-                                }
-                                div { class: "flex-1 h-1.5 rounded-full bg-light-outline/40 overflow-hidden",
-                                    div { class: "w-1/3 h-full bg-light-on-primary-container" }
-                                }
+                            video {
+                                src: asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key }),
+                                poster: asset(&w.image),
+                                controls: true,
+                                autoplay: true,
+                                playsinline: true,
+                                preload: "metadata",
+                                class: "w-full h-full object-contain",
                             }
+                        } else {
+                            img { src: asset(&current), alt: "{w.title}", class: "w-full h-full object-contain" }
                         }
                         if w.media_type == "photo" && total > 1 {
                             button {
@@ -322,7 +329,14 @@ fn Section(
                         onclick: move |_| on_open.call(w.clone()),
                         if w.media_type == "video" {
                             div { class: "relative aspect-video rounded-md bg-light-surface-container overflow-hidden shadow-sm group-hover:shadow-md transition-shadow duration-surface-enter",
-                                img { src: asset(&w.image), alt: "{w.title}", loading: "lazy", decoding: "async", class: "mh-card-img w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter" }
+                                video {
+                                    src: format!("{}#t=0.1", asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key })),
+                                    poster: asset(&w.image),
+                                    muted: true,
+                                    playsinline: true,
+                                    preload: "metadata",
+                                    class: "mh-card-img w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter",
+                                }
                                 div { class: "absolute inset-0 bg-gradient-to-t from-light-on-background/45 via-transparent to-transparent" }
                                 div { class: "absolute inset-0 flex items-center justify-center",
                                     span { class: "w-11 h-11 rounded-full bg-light-on-background/45 backdrop-blur-sm border border-light-surface-container-lowest/40 text-light-surface-container-lowest inline-flex items-center justify-center group-hover:bg-light-primary group-hover:border-light-primary group-hover:scale-105 transition-all duration-state-change",
