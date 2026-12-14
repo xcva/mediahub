@@ -261,10 +261,11 @@ fn group_images(title: &str, cover: &str) -> String {
     list.join("\n")
 }
 
-/// 首次启动时灌入设计稿里的 8 件作品及默认设置
+/// 首次启动时灌入设计稿里的示例作品及默认设置。
+/// 仅当作品表完全为空时才灌入；数据库一旦有用户自己的作品，
+/// 就不再补任何默认数据，避免被删掉的作品在重启后被重新灌回。
 pub fn seed_if_empty(db: &Database) -> SqlResult<()> {
-    let known: Vec<String> = db.list_works(false)?.into_iter().map(|w| w.title).collect();
-    {
+    if db.list_works(false)?.is_empty() {
     // 元组：(短标题, 完整标题, 类型, 分类, 年份, 时长, 器材, 描述, 封面, S3Key)
     let seeds = [
         ("形象广告《光影之间》", "品牌年度形象广告片 ·《光影之间》", "video", "商业广告", "2025.11", "02:45", "Sony FX6 · 35mm T1.5 · DaVinci Resolve", "主导前期分镜拆解与棚内光影调度，结合一镜到底移动机位展现品牌空间质感与产品工艺细节。", "assets/img/video_commercial_studio.jpg", "videos/commercial-studio.mp4"),
@@ -281,9 +282,6 @@ pub fn seed_if_empty(db: &Database) -> SqlResult<()> {
         ("荒漠沙丘纹理", "荒漠沙丘光影纹理", "photo", "自然风光", "2024.04", "", "Sony A7R V · 100-400mm", "风吹沙丘形成的几何纹理。", "assets/img/photo_desert_dunes.jpg", "photos/desert-dunes.jpg"),
     ];
     for (i, s) in seeds.iter().enumerate() {
-        if known.iter().any(|t| t.as_str() == s.0) {
-            continue;
-        }
         db.create_work(&Work {
             id: 0, title: s.0.into(), full_title: s.1.into(), media_type: s.2.into(), category: s.3.into(),
             year: s.4.into(), duration: s.5.into(), specs: s.6.into(), desc: s.7.into(),
@@ -291,8 +289,8 @@ pub fn seed_if_empty(db: &Database) -> SqlResult<()> {
             s3_key: s.9.into(), featured: true, sort_order: i as i32,
         })?;
     }
-    }
     db.backfill_group_images()?;
+    }
     let defaults = [
         ("display_name", "YourName"),
         ("title", "摄影 / 摄像师"),

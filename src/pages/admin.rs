@@ -952,6 +952,42 @@ async fn probe_video_duration(path: &str) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
+/// 从已上传的视频抓取一帧生成封面图，返回可给 asset() 用的图片路径。
+/// 浏览器侧用 video + canvas 抽首帧，dataURL 的 base64 回传给 wasm，
+/// 再走 upload_asset 落盘为真正的 jpg；音频/解码失败则返回空串由调用方兜底。
+async fn grab_video_poster(video_path: &str, title: &str) -> Option<String> {
+    let url = crate::pages::showcase::asset(video_path);
+    let js = format!(
+        "const d=await new Promise(res=>{{const v=document.createElement('video');\
+         v.muted=true;v.playsInline=true;v.preload='auto';v.src={:?};\
+         let done=false;const finish=x=>{{if(!done){{done=true;res(x||'');}}}};\
+         v.onloadeddata=()=>{{try{{const t=Math.min(0.1,(v.duration||1)/2);if(v.readyState>=2){{draw();}}\
+         else{{v.onseeked=draw;v.currentTime=t;}}}}catch(e){{finish('');}}}};\
+         function draw(){{try{{const c=document.createElement('canvas');\
+         const w=v.videoWidth||640,h=v.videoHeight||360;c.width=w;c.height=h;\
+         c.getContext('2d').drawImage(v,0,0,w,h);finish(c.toDataURL('image/jpeg',0.72).split(',')[1]||'');\
+         }}catch(e){{finish('');}}}}\
+         v.onerror=()=>finish('');setTimeout(()=>finish(''),6000);}});return d;",
+        url
+    );
+    let value = dioxus::document::eval(&js).await.ok()?;
+    let b64 = value.as_str()?;
+    if b64.is_empty() {
+        return None;
+    }
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let stem: String = title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let stem = if stem.is_empty() { "video".to_string() } else { stem };
+    upload_asset(format!("{stem}-poster.jpg"), bytes).await.ok()
+}
+
 /// 共享的文件处理：选择框与拖拽区都走这里，标题默认取文件名（去掉扩展名）。
 async fn upload_batch_files(
     files: Vec<dioxus::html::FileData>,
@@ -988,6 +1024,15 @@ async fn upload_batch_files(
                     } else {
                         "—".into()
                     };
+                    // 视频抓真实首帧作为封面；抓不到就退回一张内置视频占位图，
+                    // 绝不能把视频路径写进 image（那样 poster 会指向视频文件而失效）。
+                    let cover = if is_video {
+                        grab_video_poster(&path, &title)
+                            .await
+                            .unwrap_or_else(|| "assets/img/video_commercial_studio.jpg".into())
+                    } else {
+                        path.clone()
+                    };
                     ready.push(Work {
                         id: 0,
                         title: title.clone(),
@@ -998,8 +1043,8 @@ async fn upload_batch_files(
                         duration,
                         specs: "—".into(),
                         desc: String::new(),
-                        // 视频本身同时作为封面与播放源；展示页会优先用视频首帧预览。
-                        image: path.clone(),
+                        // image 永远是图片（真实首帧或占位图），s3_key 才是视频源。
+                        image: cover,
                         images: if is_video { String::new() } else { path.clone() },
                         s3_key: path,
                         featured: true,

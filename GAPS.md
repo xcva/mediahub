@@ -23,7 +23,7 @@
 | B3 | 不修复 | 原型自身双标题设定，单一数据源是产品化取舍，见下文判断。 |
 | B4 | 不修复 | 与设计稿行为一致，见下文判断。 |
 | D1 | 未验证 | 本地无 Docker，需在有 Docker 的机器上执行 `docker compose build`。构建链路的等价本地命令已全部通过。 |
-| D2 | 已验证 | 真实 Chromium 完成根路径与 `/portfolio/` 两套 E2E：首页 hydration、弹窗打开/ESC 关闭、登录跳转、后台面板、S3 测试提示淡出、移动端预览入口、静态资源/字体/WASM/API 全部 200。批量上传、拖拽上传与视频播放链路另做专项验证（见 D2-9~10）。 |
+| D2 | 已验证 | 真实 Chromium 完成根路径与 `/portfolio/` 两套 E2E：首页 hydration、弹窗打开/ESC 关闭、登录跳转、后台面板、S3 测试提示淡出、移动端预览入口、静态资源/字体/WASM/API 全部 200。批量上传、拖拽上传、视频真实首帧/播放与降级、种子不覆盖均做专项验证（见 D2-9~12）。 |
 
 ---
 
@@ -115,7 +115,9 @@
   7. 后台作品列表增加批量操作：表头/行复选框、全选本页、取消选择、批量精选、取消精选、批量删除（二次确认）。批量接口在单事务中执行，已用 Chromium 验证 10 项全选、精选状态切换与批量删除生效。
   8. 「添加新作品」弹窗重新分组为「基础信息 / 媒体文件与存储路径 / 封面与组图」三段，加宽到 `max-w-2xl`、限高可滚动；去掉误导性的「S3 直传」标题和「上传媒体文件至 S3」文案（该处并不上传，只自动填 Object Key）。移动端 390px 视口弹窗可滚动、页面无横向溢出。
   9. 批量上传：后台新增「批量上传」弹窗，支持文件选择与拖拽上传（`ondragover` 高亮 + `ondrop` 读 `e.files()`，需 `use dioxus::html::HasFileData`），图片/视频混合处理；标题默认取文件名（去扩展名），视频用浏览器 metadata 自动探测时长（JS 须 `return d;` 且 Rust 用 `eval(...).await.join()`，旧写法 `dioxus.send()` + `recv()` 恒为 `00:00`），默认 `featured: true` 保证上传后在首页可见，保存走 `bulk_create_works` 单事务。Chromium 验证：选 2 张图片后作品数 12→14、标题含 `avatar`/`photo_night_street`；拖入 `drop_test.jpg` 后标题为 `drop_test`；WebM 视频后台显示 `00:05`。
-  10. 视频上传/预览/播放：`upload_asset` 支持 mp4/webm/ogg/m4v，图片上限 12 MB、视频上限 256 MB，请求体上限同步提到 300 MB。首页视频作品卡片用 `<video src="{asset}#t=0.1" poster="{封面}" muted playsinline preload="metadata">` 显示首帧预览，**照片/平面作品继续用 `<img>`**（用户明确要求「平面就用图片作为预览」，不套用视频逻辑）。详情弹窗用原生 `<video controls autoplay playsinline>` 替代自绘播放按钮，并移除失效的 `Icon::Pause`。Chromium 验证：首页视频 `duration: 5.1 / readyState: 1 / videoWidth: 960`，弹窗 video `paused: false / duration: 5.1`，照片卡片 `<img>` 数量 4，JS 错误 0；测试环境 Chromium 不支持 H264 编码，MP4 无法解码属浏览器编解码限制，代码链路已支持 mp4/webm/ogg/m4v。
+  10. 视频上传/预览/播放：`upload_asset` 支持 mp4/webm/ogg/m4v，图片上限 12 MB、视频上限 256 MB，请求体上限同步提到 300 MB。**照片/平面作品继续用 `<img>`**（用户明确要求「平面就用图片作为预览」，不套用视频逻辑）。详情弹窗用原生 `<video controls autoplay playsinline>` 替代自绘播放按钮，并移除失效的 `Icon::Pause`。
+  11. 真实视频预览与降级（用户反馈「视频预览图还没实现」+ 弹窗报「没有找到支持的视频格式和 MIME 类型」）：根因是批量上传把 `image` 写成视频路径，导致 `poster` 指向视频文件而失效；同时首页卡片用 `preload=metadata` + `#t=0.1` 只加载元数据、不显示画面。修复：① 新增 `grab_video_poster`，上传视频后用 `video + canvas.toDataURL` 抓真实首帧，base64 回传 wasm 解码后经 `upload_asset` 存为 jpg，`image` 写封面、`s3_key` 写视频源（抓帧失败退回内置占位图）；② 首页卡片改为封面 `<img>` 打底 + `<video muted loop autoplay playsinline>` 播放真实画面，解码成功才淡入（`data-ready=1`），失败则 JS 隐藏 video 露出封面；③ 全局捕获 video 的 `loadeddata`/`error`，并在绑定时即时检查 `v.error`（SSR 首屏错误早于监听器注册）。注意抓帧 JS 里 `Math.min(...)` 曾多写一个 `)` 导致 `SyntaxError`，已修正。Chromium 验证：上传 WebM 后 image 为 `*-poster.jpg`（960×540 JPEG 真实首帧）、时长 `00:05`；首页真实视频 `ready_attr=1 / videoWidth=960 / readyState=4 / paused=false` 且 currentTime 循环推进；种子视频（占位路径）自动降级 `display:none` 露出封面；弹窗 video `controls=true / err=null / ready_attr=1`。
+  12. 数据库已有数据不再灌默认作品（用户反馈「数据库有文件了，不要覆盖默认的数据进去」）：原 `seed_if_empty` 名为 if-empty 实为按标题逐条补缺，删掉默认作品后重启会被重新灌回。改为仅当 `works` 表完全为空时才灌种子作品并回填组图；`settings` 默认值仍只补缺失 key、不覆盖用户已改值。Chromium 未参与此项，用真实 sqlite 验证：删除 2 个种子作品后重启，作品数保持 17、被删作品未回来。
 
 ---
 
@@ -126,5 +128,6 @@
 - 登录：账号密码校验、签名 Cookie、会话探测、退出。
 - 防爆破：3 次失败触发 60 秒封禁并递增，成功登录清零，模糊错误提示。
 - 子路径：`/portfolio/`、静态资源、`/portfolio/api/*` 全部可用，`/portfolio` 307 跳转。
-- 批量/视频：批量上传、拖拽上传、默认文件名标题、视频时长探测、首页首帧预览与弹窗原生播放均通过 Chromium 验证；照片卡片未被视频逻辑误伤。
+- 批量/视频：批量上传、拖拽上传、默认文件名标题、视频时长探测、真实首帧封面、首页真实画面播放与解码失败降级、弹窗原生播放均通过 Chromium 验证；照片卡片未被视频逻辑误伤。
+- 数据：数据库已有作品时重启不再回灌被删的默认作品。
 - 编译：server 与 wasm 两端 check/debug/release 全通过。

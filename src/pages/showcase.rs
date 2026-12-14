@@ -79,6 +79,34 @@ pub fn Showcase() -> Element {
         );
     });
 
+    // 视频预览降级：解码成功才淡入真实画面；加载失败则隐藏 video 露出底层封面图。
+    // 用捕获阶段的全局监听 + MutationObserver，覆盖轮播/弹窗动态重建的节点。
+    // 只注册一次（window.__mhVideoReady），SSR 下 eval 为空操作。
+    use_effect(|| {
+        dioxus::document::eval(
+            "window.__mhVideoReady || (window.__mhVideoReady = 1, (function(){\
+             var SEL='video[data-video-preview]';\
+             function ok(v){ v.setAttribute('data-ready','1'); try{ v.play().catch(function(){}); }catch(e){} }\
+             function bad(v){ v.removeAttribute('data-ready'); v.style.display='none'; }\
+             function bind(v){ if(v.__mhBound) return; v.__mhBound=1;\
+               v.addEventListener('loadeddata', function(){ ok(v); });\
+               v.addEventListener('canplay', function(){ ok(v); });\
+               v.addEventListener('playing', function(){ ok(v); });\
+               v.addEventListener('error', function(){ bad(v); });\
+               if(v.error){ bad(v); } else if(v.readyState>=2){ ok(v); } }\
+             function scan(root){ if(n_select(root)) bind(root);\
+               (root.querySelectorAll?root.querySelectorAll(SEL):[]).forEach(bind); }\
+             function n_select(r){ return r.matches&&r.matches(SEL); }\
+             document.addEventListener('loadeddata', function(e){ if(e.target.matches&&e.target.matches(SEL)) ok(e.target); }, true);\
+             document.addEventListener('error', function(e){ if(e.target.matches&&e.target.matches(SEL)) bad(e.target); }, true);\
+             new MutationObserver(function(ms){ ms.forEach(function(m){ m.addedNodes.forEach(function(n){\
+               if(n.nodeType!==1) return; if(n.matches&&n.matches(SEL)) bind(n); scan(n); }); }); })\
+               .observe(document.body, {childList:true, subtree:true});\
+             scan(document);\
+             })());",
+        );
+    });
+
     // 照片组左右切换时重放滑动动画。
     use_effect(move || {
         let _ = photo_index();
@@ -243,6 +271,7 @@ pub fn Showcase() -> Element {
                     div { class: "relative w-full aspect-video flex items-center justify-center overflow-hidden", "data-photo-frame": "1",
                         if w.media_type == "video" {
                             video {
+                                "data-video-preview": "1",
                                 src: asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key }),
                                 poster: asset(&w.image),
                                 controls: true,
@@ -329,15 +358,27 @@ fn Section(
                         onclick: move |_| on_open.call(w.clone()),
                         if w.media_type == "video" {
                             div { class: "relative aspect-video rounded-md bg-light-surface-container overflow-hidden shadow-sm group-hover:shadow-md transition-shadow duration-surface-enter",
+                                // 封面图打底：视频一旦加载失败，JS 移除 <video> 后仍能正确显示预览。
+                                img {
+                                    src: asset(&w.image),
+                                    alt: "{w.title}",
+                                    loading: "lazy",
+                                    decoding: "async",
+                                    class: "absolute inset-0 w-full h-full object-cover mh-card-img group-hover:scale-105 transition-transform duration-surface-enter",
+                                }
+                                // 真实视频画面：静音自动循环，仅播放成功才淡入覆盖封面。
                                 video {
-                                    src: format!("{}#t=0.1", asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key })),
+                                    "data-video-preview": "1",
+                                    src: asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key }),
                                     poster: asset(&w.image),
                                     muted: true,
+                                    loop: true,
+                                    autoplay: true,
                                     playsinline: true,
                                     preload: "metadata",
-                                    class: "mh-card-img w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter",
+                                    class: "absolute inset-0 w-full h-full object-cover mh-video-preview",
                                 }
-                                div { class: "absolute inset-0 bg-gradient-to-t from-light-on-background/45 via-transparent to-transparent" }
+                                div { class: "absolute inset-0 bg-gradient-to-t from-light-on-background/45 via-transparent to-transparent pointer-events-none" }
                                 div { class: "absolute inset-0 flex items-center justify-center",
                                     span { class: "w-11 h-11 rounded-full bg-light-on-background/45 backdrop-blur-sm border border-light-surface-container-lowest/40 text-light-surface-container-lowest inline-flex items-center justify-center group-hover:bg-light-primary group-hover:border-light-primary group-hover:scale-105 transition-all duration-state-change",
                                         {icon(Icon::Play, "w-6 h-6")}
