@@ -2240,9 +2240,11 @@ dependencies = [
  "chrono",
  "dioxus",
  "dioxus-fullstack-core",
+ "futures-util",
  "hex",
  "hmac",
  "http",
+ "js-sys",
  "password-hash",
  "rusqlite",
  "serde",
@@ -2252,6 +2254,8 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

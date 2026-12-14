@@ -783,6 +783,9 @@ fn set_group(mut images: Signal<String>, mut cover: Signal<String>, paths: Vec<S
 fn ImageGroupEditor(images: Signal<String>, cover: Signal<String>) -> Element {
     let mut uploading = use_signal(|| false);
     let mut err = use_signal(|| None::<String>);
+    // 拖拽排序：记录来源索引与当前悬停目标，用于高亮与放置。
+    let mut drag_from = use_signal(|| None::<usize>);
+    let mut drag_over = use_signal(|| None::<usize>);
     let paths = parse_paths(&images());
 
     rsx! {
@@ -825,14 +828,56 @@ fn ImageGroupEditor(images: Signal<String>, cover: Signal<String>) -> Element {
             } else {
                 div { class: "grid grid-cols-3 sm:grid-cols-4 gap-gutter-xs",
                     for (i, path) in paths.iter().enumerate() {
-                        div { class: "relative aspect-video rounded border border-light-outline-variant overflow-hidden bg-light-surface-container group",
-                            img { src: crate::pages::showcase::asset(path), alt: short_name(path), loading: "lazy", decoding: "async", class: "w-full h-full object-cover" }
+                        div {
+                            class: if drag_over() == Some(i) { "relative aspect-video rounded border-2 border-light-primary overflow-hidden bg-light-surface-container cursor-grab opacity-70" } else if i == 0 { "relative aspect-video rounded border-2 border-light-primary overflow-hidden bg-light-surface-container cursor-grab" } else { "relative aspect-video rounded border border-light-outline-variant overflow-hidden bg-light-surface-container cursor-grab" },
+                            draggable: true,
+                            ondragstart: move |e: DragEvent| {
+                                let _ = e.data_transfer().set_data("text/plain", &i.to_string());
+                                drag_from.set(Some(i));
+                            },
+                            ondragover: move |e: DragEvent| {
+                                e.prevent_default();
+                                drag_over.set(Some(i));
+                            },
+                            ondragleave: move |_| {
+                                if drag_over() == Some(i) { drag_over.set(None); }
+                            },
+                            ondrop: move |e: DragEvent| {
+                                e.prevent_default();
+                                let from = drag_from().or_else(|| e.data_transfer().get_as_text().and_then(|s| s.parse().ok()));
+                                if let Some(from) = from {
+                                    if from != i {
+                                        let mut next = parse_paths(&images());
+                                        let item = next.remove(from);
+                                        next.insert(i, item);
+                                        set_group(images, cover, next);
+                                    }
+                                }
+                                drag_from.set(None);
+                                drag_over.set(None);
+                            },
+                            ondragend: move |_| {
+                                drag_from.set(None);
+                                drag_over.set(None);
+                            },
+                            img { src: crate::pages::showcase::asset(path), alt: short_name(path), loading: "lazy", decoding: "async", class: "w-full h-full object-cover pointer-events-none" }
                             span { class: "absolute left-1 top-1 px-1 rounded bg-light-on-background/70 text-white font-label text-label-sm", "{i + 1}" }
                             if i == 0 {
                                 span { class: "absolute right-1 top-1 px-1 rounded bg-light-primary text-light-on-primary font-label text-label-sm", "封面" }
                             }
                             div { class: "absolute inset-x-0 bottom-0 flex items-center justify-center gap-2 bg-gradient-to-t from-black/70 to-transparent pt-4 pb-1",
                                 if i > 0 {
+                                    button {
+                                        r#type: "button", class: "px-1 rounded text-white hover:text-light-primary-container font-label text-label-sm",
+                                        title: "设为封面",
+                                        onclick: move |_| {
+                                            let mut next = parse_paths(&images());
+                                            let item = next.remove(i);
+                                            next.insert(0, item);
+                                            set_group(images, cover, next);
+                                        },
+                                        "设为封面"
+                                    }
                                     button {
                                         r#type: "button", class: "text-2xl leading-none text-white hover:text-light-primary-container",
                                         title: "向前移动",
@@ -870,6 +915,7 @@ fn ImageGroupEditor(images: Signal<String>, cover: Signal<String>) -> Element {
                         }
                     }
                 }
+                p { class: "font-label text-label-sm text-light-on-surface-variant", "拖动缩略图可调整顺序；第一张为封面，也可点「设为封面」直接指定。" }
             }
 
             if uploading() { p { class: "font-body text-body-md text-light-primary", "正在上传照片…" } }
@@ -899,6 +945,8 @@ fn AddWorkModal(on_close: EventHandler<()>, on_added: EventHandler<()>) -> Eleme
     let total = use_signal(|| 0usize);
     let current = use_signal(|| String::new());
     let upload_err = use_signal(|| None::<String>);
+    // 超大文件提醒：不阻止上传，只建议在上传前压缩以加快首页加载。
+    let big_hint = use_signal(|| None::<String>);
     let mut dragging = use_signal(|| false);
     // 进度百分比：按已上传字节计算，大文件每个分片都会推进。
     let pct = use_signal(|| 0usize);
@@ -955,7 +1003,7 @@ fn AddWorkModal(on_close: EventHandler<()>, on_added: EventHandler<()>) -> Eleme
                                     e.prevent_default();
                                     dragging.set(false);
                                     let files = e.files();
-                                    spawn(async move { upload_and_commit(files, uploading, done, total, current, upload_err, pct, on_added).await; });
+                                    spawn(async move { upload_and_commit(files, uploading, done, total, current, upload_err, pct, big_hint, on_added).await; });
                                 },
                                 {icon(Icon::CloudUpload, "w-8 h-8")}
                                 p { class: "font-body text-body-md", "把图片或视频拖到这里" }
@@ -966,7 +1014,7 @@ fn AddWorkModal(on_close: EventHandler<()>, on_added: EventHandler<()>) -> Eleme
                                         disabled: uploading(),
                                         onchange: move |e: Event<FormData>| {
                                             let files = e.files();
-                                            spawn(async move { upload_and_commit(files, uploading, done, total, current, upload_err, pct, on_added).await; });
+                                            spawn(async move { upload_and_commit(files, uploading, done, total, current, upload_err, pct, big_hint, on_added).await; });
                                         },
                                     }
                                 }
@@ -989,6 +1037,7 @@ fn AddWorkModal(on_close: EventHandler<()>, on_added: EventHandler<()>) -> Eleme
                                 }
                             }
                         }
+                        if let Some(h) = big_hint() { p { class: "rounded bg-light-surface-container px-gutter-sm py-gutter-xs text-light-on-surface-variant font-body text-label-sm", "{h}" } }
                         if let Some(e) = upload_err() { p { class: "text-light-error font-body text-body-md", "{e}" } }
                         div { class: "flex items-center justify-end border-t border-light-outline-variant pt-gutter-md",
                             button { r#type: "button", class: "px-gutter-md py-gutter-xs rounded border border-light-outline-variant text-light-on-surface-variant hover:text-light-on-surface font-body text-label-lg", onclick: move |_| on_close.call(()), "关闭" }
@@ -1113,33 +1162,103 @@ async fn grab_video_poster(video_path: &str, title: &str) -> Option<String> {
 
 /// 单片大小：8 MB。Cloudflare 免费版单请求体上限约 100 MB，
 /// 8 MB 留有充分余量，同时片数不至于过多。
-const CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
-/// 大文件分片上传：逐片写临时 .part，最后请求服务端按序合并。
-/// 每个请求的请求体只有一片，绕过反代 413。
-async fn upload_bytes_chunked(
+/// 从浏览器 File 中读取 [start, end) 一段字节。
+/// 关键：用 File.slice() 只把这一片加载进 wasm，内存峰值 ≈ 单片大小，
+/// 不会像 read_bytes() 那样把整个大文件（可能 800MB+）一次性读进内存。
+#[cfg(target_arch = "wasm32")]
+async fn read_file_chunk(
+    file: &dioxus::html::FileData,
+    start: u64,
+    end: u64,
+) -> Result<Vec<u8>, String> {
+    let js_file = file
+        .inner()
+        .downcast_ref::<web_sys::File>()
+        .ok_or_else(|| "无法读取浏览器文件对象".to_string())?;
+    let blob = js_file
+        .slice_with_f64_and_f64(start as f64, end as f64)
+        .map_err(|_| "切片文件失败".to_string())?;
+    let buf = wasm_bindgen_futures::JsFuture::from(blob.array_buffer())
+        .await
+        .map_err(|_| "读取文件分片失败".to_string())?;
+    Ok(js_sys::Uint8Array::new(&buf).to_vec())
+}
+
+/// 服务端渲染编译占位：SSR 不会真正调用上传，仅满足类型检查。
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_file_chunk(
+    _file: &dioxus::html::FileData,
+    _start: u64,
+    _end: u64,
+) -> Result<Vec<u8>, String> {
+    Err("分片读取仅支持浏览器".into())
+}
+
+/// 大文件流式分片上传：每次只从 File 切 8MB 上传，最后请求服务端按序合并。
+/// 内存峰值 ≈ 8MB，可支持到服务端 2GB 上限；请求体只有一片，绕过反代 413。
+async fn upload_file_chunked(
+    file: &dioxus::html::FileData,
     name: &str,
-    bytes: &[u8],
     upload_id: &str,
     mut current: Signal<String>,
     mut pct: Signal<usize>,
     sent_before: u64,
     total_bytes: u64,
 ) -> Result<String, String> {
-    let chunks: Vec<&[u8]> = bytes.chunks(CHUNK_BYTES).collect();
-    if chunks.is_empty() {
+    let size = file.size();
+    if size == 0 {
         return Err("文件为空".into());
     }
-    let n = chunks.len();
-    for (i, part) in chunks.iter().enumerate() {
-        current.set(format!("{name}（上传分片 {}/{}）", i + 1, n));
-        upload_chunk(upload_id.to_string(), i, n, part.to_vec())
-            .await
-            .map_err(|e| e.to_string())?;
-        if total_bytes > 0 {
-            pct.set(((sent_before + part.len() as u64) * 100 / total_bytes) as usize);
-        }
+    let n = ((size + CHUNK_BYTES - 1) / CHUNK_BYTES) as usize;
+
+    current.set(format!("{name}（分片上传中 · 共 {n} 片）"));
+
+    // 并发上传：串行时 100 片 = 100 次网络往返，延迟叠加非常卡。
+    // 用 4 路并发把往返压到约 1/4；每片写独立 .part 文件，服务端无需加锁。
+    use futures_util::StreamExt;
+    const PARALLEL: usize = 4;
+    let done_bytes = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let first_err = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+    let chunks: Vec<usize> = (0..n).collect();
+    futures_util::stream::iter(chunks)
+        .for_each_concurrent(PARALLEL, |i| {
+            let done_bytes = done_bytes.clone();
+            let first_err = first_err.clone();
+            async move {
+                if first_err.borrow().is_some() {
+                    return;
+                }
+                let start = (i as u64) * CHUNK_BYTES;
+                let end = std::cmp::min(start + CHUNK_BYTES, size);
+                let part = match read_file_chunk(file, start, end).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        *first_err.borrow_mut() = Some(e);
+                        return;
+                    }
+                };
+                if let Err(e) = upload_chunk(upload_id.to_string(), i, n, part).await {
+                    *first_err.borrow_mut() = Some(e.to_string());
+                    return;
+                }
+                let sent = done_bytes.get() + (end - start);
+                done_bytes.set(sent);
+                // 只在百分比真的变化时更新信号，减少 UI 重渲染带来的卡顿。
+                if total_bytes > 0 {
+                    let next = ((sent_before + sent) * 100 / total_bytes) as usize;
+                    if next != pct() {
+                        pct.set(next);
+                    }
+                }
+            }
+        })
+        .await;
+    if let Some(e) = first_err.borrow().as_ref() {
+        return Err(e.clone());
     }
+
     current.set(format!("{name}（合并分片）"));
     finalize_upload(upload_id.to_string(), name.to_string(), n)
         .await
@@ -1156,6 +1275,7 @@ async fn upload_and_commit(
     mut current: Signal<String>,
     mut err: Signal<Option<String>>,
     mut pct: Signal<usize>,
+    mut big_hint: Signal<Option<String>>,
     on_added: EventHandler<()>,
 ) {
     if files.is_empty() {
@@ -1163,6 +1283,16 @@ async fn upload_and_commit(
     }
     uploading.set(true);
     err.set(None);
+    // 超过 200MB 给温和提醒：技术上能传，但压缩后首页加载快得多。
+    let biggest = files.iter().map(|f| f.size()).max().unwrap_or(0);
+    big_hint.set(if biggest > 200 * 1024 * 1024 {
+        Some(format!(
+            "检测到单个文件 {:.0} MB。可上传，但建议先用 H.264 压到 150 MB 以内，首页加载会快很多。",
+            biggest as f64 / 1024.0 / 1024.0
+        ))
+    } else {
+        None
+    });
     done.set(0);
     pct.set(0);
     let file_count = files.len();
@@ -1183,47 +1313,54 @@ async fn upload_and_commit(
     let mut ready = Vec::new();
     for (i, file) in files.into_iter().enumerate() {
         let name = file.name();
-        current.set(format!("{name}（读取中）"));
-        let bytes = match file.read_bytes().await {
-            Ok(b) if !b.is_empty() => b.to_vec(),
-            Ok(_) => {
-                err.set(Some(format!("{name} 是空文件，已跳过")));
-                continue;
-            }
-            Err(e) => {
-                err.set(Some(format!("读取文件失败：{e}")));
-                break;
-            }
-        };
+        let size = file.size();
 
-        // 超过 8MB 自动分片，其余沿用单请求上传。
-        let path = if bytes.len() > CHUNK_BYTES {
+        // 超过 8MB 走流式分片：每次只切 8MB 进内存，避免大文件把 wasm 撑爆。
+        // 小文件仍用 read_bytes + 单请求上传，路径最短。
+        let path = if size > CHUNK_BYTES {
             let upload_id = format!("{stamp}-{i}");
-            match upload_bytes_chunked(
-                &name, &bytes, &upload_id, current, pct, sent_bytes, total_bytes,
+            match upload_file_chunked(
+                &file, &name, &upload_id, current, pct, sent_bytes, total_bytes,
             )
             .await
             {
-                Ok(p) => p,
+                Ok(p) => {
+                    sent_bytes += size;
+                    p
+                }
                 Err(e) => {
                     err.set(Some(e));
                     break;
                 }
             }
         } else {
+            current.set(format!("{name}（读取中）"));
+            let bytes = match file.read_bytes().await {
+                Ok(b) if !b.is_empty() => b.to_vec(),
+                Ok(_) => {
+                    err.set(Some(format!("{name} 是空文件，已跳过")));
+                    continue;
+                }
+                Err(e) => {
+                    err.set(Some(format!("读取文件失败：{e}")));
+                    break;
+                }
+            };
             current.set(format!("{name}（上传中）"));
-            match upload_asset(name.clone(), bytes.clone()).await {
-                Ok(p) => p,
+            match upload_asset(name.clone(), bytes).await {
+                Ok(p) => {
+                    sent_bytes += size;
+                    if total_bytes > 0 {
+                        pct.set((sent_bytes * 100 / total_bytes) as usize);
+                    }
+                    p
+                }
                 Err(e) => {
                     err.set(Some(e.to_string()));
                     break;
                 }
             }
         };
-        if bytes.len() <= CHUNK_BYTES && total_bytes > 0 {
-            sent_bytes += bytes.len() as u64;
-            pct.set((sent_bytes * 100 / total_bytes) as usize);
-        }
 
         let title = name
             .rsplit_once('.')

@@ -21,9 +21,16 @@ serde_json = "1"
 # 上传视频时把 canvas 抓取的首帧（dataURL 的 base64）解码为图片字节。
 # 非 optional：wasm 端抓取封面、server 端都可能需要。
 base64 = "0.22"
+futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 chrono = { version = "0.4", optional = true }
+
+# wasm 端流式读取：File.slice() 逐片取字节，避免大文件整体进 wasm 内存。
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", features = ["Blob", "File"] }
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
 
 [features]
 default = ["server"]
