@@ -58,11 +58,70 @@ impl UploadConfig {
     }
 }
 
+/// 用户主动取消上传时返回的标记，避免把取消当成普通失败展示。
+pub const UPLOAD_CANCELLED: &str = "__upload_cancelled__";
+
+/// 一次上传任务的取消句柄。取消时中止所有在途 XHR，
+/// 分片上传会在自己的流程里清理服务端临时目录。
+#[derive(Clone, Default)]
+pub struct UploadHandle {
+    cancelled: std::rc::Rc<std::cell::Cell<bool>>,
+    #[cfg(target_arch = "wasm32")]
+    requests: std::rc::Rc<std::cell::RefCell<Vec<web_sys::XmlHttpRequest>>>,
+}
+
+impl PartialEq for UploadHandle {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
+}
+
+impl UploadHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+
+    /// 下一次上传前复用同一个句柄时先复位，避免上一次的取消状态残留。
+    pub fn reset(&self) {
+        self.cancelled.set(false);
+        #[cfg(target_arch = "wasm32")]
+        self.requests.borrow_mut().clear();
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.set(true);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let pending = self.requests.borrow().clone();
+            for xhr in pending {
+                let _ = xhr.abort();
+            }
+            self.requests.borrow_mut().clear();
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn track(&self, xhr: web_sys::XmlHttpRequest) {
+        self.requests.borrow_mut().push(xhr);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn untrack(&self, xhr: &web_sys::XmlHttpRequest) {
+        self.requests.borrow_mut().retain(|item| item != xhr);
+    }
+}
+
 /// 一次上传任务的实时状态。所有显示进度的地方读取同一个信号即可。
 #[derive(Clone, PartialEq, Default)]
 pub struct UploadStatus {
     /// 是否正在上传（包含抓帧、合并分片等收尾阶段）。
     pub active: bool,
+    /// 用户已主动取消。取消不算失败，不显示错误色。
+    pub cancelled: bool,
     /// 当前阶段文案，如「上传中」「合并分片」「生成封面」。
     pub phase: String,
     /// 当前文件名。
@@ -85,6 +144,7 @@ impl UploadStatus {
     pub fn start(file_count: usize, bytes_total: u64) -> Self {
         Self {
             active: true,
+            cancelled: false,
             phase: "准备上传".into(),
             current: String::new(),
             file_index: 0,
@@ -107,10 +167,20 @@ impl UploadStatus {
     pub fn finish(&mut self) {
         self.active = false;
         self.failed = false;
+        self.cancelled = false;
         self.phase = "上传完成".into();
         self.speed_bps = 0;
         self.files_done = self.file_count;
         self.bytes_done = self.bytes_total;
+    }
+
+    /// 取消后立刻结束进度状态，让弹窗可以关闭、文件选择可以重新使用。
+    pub fn mark_cancelled(&mut self) {
+        self.active = false;
+        self.failed = false;
+        self.cancelled = true;
+        self.phase = "上传已取消".into();
+        self.speed_bps = 0;
     }
 
     pub fn set_phase(&mut self, phase: impl Into<String>) {
@@ -165,6 +235,7 @@ pub async fn upload_one(
     total_bytes: u64,
     file_index: usize,
     file_count: usize,
+    handle: UploadHandle,
 ) -> Result<String, String> {
     let name = file.name();
     let original_size = file.size();
@@ -176,6 +247,7 @@ pub async fn upload_one(
     let bytes_total = total_bytes.max(base_bytes + original_size);
     let base = UploadStatus {
         active: true,
+        cancelled: false,
         phase: "准备上传".into(),
         current: name.clone(),
         file_index,
@@ -205,15 +277,25 @@ pub async fn upload_one(
         }
     }
 
-    let result = if let Some(e) = compress_error {
+    let result = if handle.is_cancelled() {
+        Err(UPLOAD_CANCELLED.to_string())
+    } else if let Some(e) = compress_error {
         Err(e)
     } else if let Some(bytes) = prepared {
-        upload_single_bytes(&upload_name, bytes, status, base.clone(), original_size).await
+        upload_single_bytes(&upload_name, bytes, status, base.clone(), original_size, handle.clone()).await
     } else if original_size <= cfg.chunk_bytes {
-        upload_single(file, &name, original_size, status, cfg, base.clone()).await
+        upload_single(file, &name, original_size, status, cfg, base.clone(), handle.clone()).await
     } else {
-        upload_chunked(file, &name, status, cfg, base.clone()).await
+        upload_chunked(file, &name, status, cfg, base.clone(), handle.clone()).await
     };
+
+    let cancelled = handle.is_cancelled() || matches!(&result, Err(e) if e == UPLOAD_CANCELLED);
+    if cancelled {
+        let mut st = base;
+        st.mark_cancelled();
+        status.set(st);
+        return Err(UPLOAD_CANCELLED.to_string());
+    }
 
     match &result {
         Ok(_) => {
@@ -253,6 +335,7 @@ use wasm_bindgen_futures::JsFuture;
 #[derive(Clone)]
 struct Meter {
     status: Signal<UploadStatus>,
+    handle: UploadHandle,
     base: UploadStatus,
     base_bytes: u64,
     file_bytes: u64,
@@ -266,12 +349,14 @@ struct Meter {
 impl Meter {
     fn new(
         status: Signal<UploadStatus>,
+        handle: UploadHandle,
         base: UploadStatus,
         base_bytes: u64,
         file_bytes: u64,
     ) -> Self {
         Self {
             status,
+            handle,
             base,
             base_bytes,
             file_bytes,
@@ -284,7 +369,8 @@ impl Meter {
 
     /// 累加已上传字节；刷新 UI 做 120ms 节流，避免每个网络回调都重渲染。
     fn add(&self, delta: u64, force: bool) {
-        if delta == 0 && !force {
+        // 取消后不再用旧进度覆盖「已取消」状态。
+        if self.handle.is_cancelled() || (delta == 0 && !force) {
             return;
         }
         let done = (self.done.get() + delta).min(self.file_bytes);
@@ -332,12 +418,17 @@ async fn xhr_put(
     url: String,
     body: Rc<Vec<u8>>,
     on_progress: Rc<dyn Fn(u64)>,
+    handle: UploadHandle,
 ) -> Result<String, String> {
     use std::cell::RefCell;
 
+    if handle.is_cancelled() {
+        return Err(UPLOAD_CANCELLED.to_string());
+    }
     let xhr = web_sys::XmlHttpRequest::new().map_err(|_| "无法创建上传请求".to_string())?;
     xhr.open_with_async("PUT", &url, true)
         .map_err(|e| js_err(e, "打开上传请求失败"))?;
+    handle.track(xhr.clone());
     let _ = xhr.set_request_header("Content-Type", "application/octet-stream");
     xhr.set_with_credentials(true);
 
@@ -416,10 +507,18 @@ async fn xhr_put(
         }
     });
 
-    match JsFuture::from(promise).await {
+    let result = match JsFuture::from(promise).await {
         Ok(v) => Ok(v.as_string().unwrap_or_default()),
-        Err(e) => Err(js_err(e, "上传失败")),
-    }
+        Err(e) => {
+            if handle.is_cancelled() {
+                Err(UPLOAD_CANCELLED.to_string())
+            } else {
+                Err(js_err(e, "上传失败"))
+            }
+        }
+    };
+    handle.untrack(&xhr);
+    result
 }
 
 /// 分片请求失败时最多再试 2 次，避免偶发网络抖动导致整批失败。
@@ -428,13 +527,18 @@ async fn xhr_put_retry(
     url: String,
     body: Rc<Vec<u8>>,
     on_progress: Rc<dyn Fn(u64)>,
+    handle: UploadHandle,
 ) -> Result<String, String> {
     let mut last = String::new();
     for attempt in 0..3 {
-        match xhr_put(url.clone(), body.clone(), on_progress.clone()).await {
+        match xhr_put(url.clone(), body.clone(), on_progress.clone(), handle.clone()).await {
             Ok(v) => return Ok(v),
             Err(e) => {
                 last = e;
+                // 取消是用户意图，不再重试，也不当作失败上报。
+                if last == UPLOAD_CANCELLED || handle.is_cancelled() {
+                    return Err(UPLOAD_CANCELLED.to_string());
+                }
                 if attempt < 2 {
                     // 立即重试即可；失败通常来自连接被边缘节点回收。
                     continue;
@@ -458,15 +562,11 @@ fn encode_component(raw: &str) -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn new_upload_id() -> String {
-    dioxus::document::eval(
-        "return (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : \
-         ('u' + Date.now().toString(36) + Math.random().toString(36).slice(2));",
-    )
-    .await
-    .ok()
-    .and_then(|v| v.as_str().map(|s| s.to_string()))
-    .unwrap_or_else(|| format!("u{}", js_sys::Date::now() as u64))
+fn new_upload_id() -> String {
+    // 直接在 wasm 里生成，省掉一次 dioxus eval 往返（每个大文件一次）。
+    let stamp = js_sys::Date::now() as u64;
+    let random = (js_sys::Math::random() * 1.0e12) as u64;
+    format!("u{stamp:x}{random:x}")
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -631,15 +731,19 @@ async fn upload_single(
     status: Signal<UploadStatus>,
     _cfg: UploadConfig,
     base: UploadStatus,
+    handle: UploadHandle,
 ) -> Result<String, String> {
     let bytes = file
         .read_bytes()
         .await
         .map_err(|e| format!("读取文件失败：{e}"))?;
+    if handle.is_cancelled() {
+        return Err(UPLOAD_CANCELLED.to_string());
+    }
     if bytes.is_empty() {
         return Err(format!("{name} 是空文件"));
     }
-    upload_single_bytes(name, bytes.to_vec(), status, base, size).await
+    upload_single_bytes(name, bytes.to_vec(), status, base, size, handle).await
 }
 
 /// 上传一段已在内存里的字节（例如浏览器压缩后的图片）。
@@ -651,12 +755,13 @@ async fn upload_single_bytes(
     status: Signal<UploadStatus>,
     base: UploadStatus,
     logical_size: u64,
+    handle: UploadHandle,
 ) -> Result<String, String> {
     let actual_size = bytes.len() as u64;
     if actual_size == 0 {
         return Err(format!("{name} 是空文件"));
     }
-    let meter = Meter::new(status, base, 0, logical_size);
+    let meter = Meter::new(status, handle.clone(), base, 0, logical_size);
     meter.add(0, true);
     let url = format!(
         "{}?name={}",
@@ -679,7 +784,7 @@ async fn upload_single_bytes(
             }
         })
     };
-    let result = xhr_put_retry(url, Rc::new(bytes), progress).await;
+    let result = xhr_put_retry(url, Rc::new(bytes), progress, handle).await;
     if result.is_ok() {
         meter.finish_file();
     }
@@ -693,14 +798,15 @@ async fn upload_chunked(
     mut status: Signal<UploadStatus>,
     cfg: UploadConfig,
     base: UploadStatus,
+    handle: UploadHandle,
 ) -> Result<String, String> {
     use futures_util::StreamExt;
 
     let size = file.size();
     let chunk_bytes = cfg.chunk_bytes.max(1);
     let total_chunks = size.div_ceil(chunk_bytes) as usize;
-    let uid = new_upload_id().await;
-    let meter = Meter::new(status, base, 0, size);
+    let uid = new_upload_id();
+    let meter = Meter::new(status, handle.clone(), base, 0, size);
     meter.add(0, true);
 
     let first_err = Rc::new(std::cell::RefCell::new(None::<String>));
@@ -711,8 +817,9 @@ async fn upload_chunked(
             let name = name.to_string();
             let meter = meter.clone();
             let first_err = first_err.clone();
+            let handle = handle.clone();
             async move {
-                if first_err.borrow().is_some() {
+                if handle.is_cancelled() || first_err.borrow().is_some() {
                     return;
                 }
                 let start = (i as u64) * chunk_bytes;
@@ -721,7 +828,9 @@ async fn upload_chunked(
                 let part = match read_file_chunk(file, start, end).await {
                     Ok(p) => Rc::new(p),
                     Err(e) => {
-                        *first_err.borrow_mut() = Some(e);
+                        if !handle.is_cancelled() {
+                            *first_err.borrow_mut() = Some(e);
+                        }
                         return;
                     }
                 };
@@ -744,13 +853,14 @@ async fn upload_chunked(
                         }
                     })
                 };
-                match xhr_put_retry(url, part, progress).await {
+                match xhr_put_retry(url, part, progress, handle.clone()).await {
                     Ok(_) => {
                         let prev = seen.get();
                         if prev < len {
                             meter.add(len - prev, false);
                         }
                     }
+                    Err(e) if e == UPLOAD_CANCELLED => return,
                     Err(e) => {
                         *first_err.borrow_mut() = Some(format!("{name} 分片 {}/{total_chunks} 上传失败：{e}", i + 1));
                     }
@@ -760,9 +870,24 @@ async fn upload_chunked(
         .await;
 
     let first_err = first_err.borrow_mut().take();
+    let cleanup_uid = uid.clone();
+    let cleanup = async move {
+        let abort_url = api_url(&format!("api/upload/abort/{cleanup_uid}"));
+        // 用全新句柄：取消中的任务自身的句柄会拦截所有新请求。
+        let _ = xhr_put(
+            abort_url,
+            Rc::new(Vec::new()),
+            Rc::new(|_| {}),
+            UploadHandle::new(),
+        )
+        .await;
+    };
+    if handle.is_cancelled() {
+        cleanup.await;
+        return Err(UPLOAD_CANCELLED.to_string());
+    }
     if let Some(e) = first_err {
-        let abort_url = api_url(&format!("api/upload/abort/{uid}"));
-        let _ = xhr_put(abort_url, Rc::new(Vec::new()), Rc::new(|_| {})).await;
+        cleanup.await;
         return Err(e);
     }
 
@@ -801,6 +926,7 @@ async fn read_file_chunk(
 // ==================== 服务端渲染占位 ====================
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 pub async fn upload_one(
     _file: &FileData,
     _status: Signal<UploadStatus>,
@@ -809,6 +935,7 @@ pub async fn upload_one(
     _total_bytes: u64,
     _file_index: usize,
     _file_count: usize,
+    _handle: UploadHandle,
 ) -> Result<String, String> {
     Err("上传仅支持在浏览器中使用".into())
 }

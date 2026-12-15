@@ -33,8 +33,15 @@ html { -webkit-font-smoothing: antialiased; }
 .mh-slide-next { animation: mh-slide-next 280ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
 .mh-slide-prev { animation: mh-slide-prev 280ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
 
+/* 后台编辑抽屉：从右侧完整滑入 */
+@keyframes mh-drawer-in {
+  from { transform: translateX(100%); }
+  to   { transform: translateX(0); }
+}
+.mh-drawer-in { animation: mh-drawer-in 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+
 @media (prefers-reduced-motion: reduce) {
-  .mh-modal-in, .mh-slide-next, .mh-slide-prev { animation: none; }
+  .mh-modal-in, .mh-slide-next, .mh-slide-prev, .mh-drawer-in { animation: none; }
 }
 
 /* 长列表按区块延迟渲染，降低首屏布局成本 */

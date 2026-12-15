@@ -263,6 +263,27 @@ pub async fn bulk_set_series(ids: Vec<i64>, series: String) -> ServerFnResult<us
 }
 
 #[server(prefix = "/api")]
+pub async fn bulk_clear_series(ids: Vec<i64>) -> ServerFnResult<usize> {
+    let state = require_auth()?;
+    let count = state
+        .db
+        .bulk_clear_series(&ids)
+        .map_err(|e| ServerFnError::new(format!("批量移出系列失败: {e}")))?;
+    Ok(count)
+}
+
+/// 整组改名；新名字为空时等同于把该系列全部移出分组。
+#[server(prefix = "/api")]
+pub async fn rename_series(from: String, to: String) -> ServerFnResult<usize> {
+    let state = require_auth()?;
+    let count = state
+        .db
+        .rename_series(&from, &to)
+        .map_err(|e| ServerFnError::new(format!("重命名系列失败: {e}")))?;
+    Ok(count)
+}
+
+#[server(prefix = "/api")]
 pub async fn bulk_delete_works(ids: Vec<i64>) -> ServerFnResult<usize> {
     let state = require_auth()?;
     let count = state

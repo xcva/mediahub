@@ -239,6 +239,39 @@ impl Database {
         Ok(changed)
     }
 
+    /// 批量把选中作品移出系列（清空 series），单事务提交。
+    pub fn bulk_clear_series(&self, ids: &[i64]) -> SqlResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut stmt = tx.prepare("UPDATE works SET series='' WHERE id=?1")?;
+            for id in ids {
+                changed += stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// 整组重命名：目标系列已存在时直接合并，不存在时相当于新建。
+    /// 空的新名字等同于移出该系列。返回实际影响行数。
+    pub fn rename_series(&self, from: &str, to: &str) -> SqlResult<usize> {
+        let from = from.trim();
+        if from.is_empty() {
+            return Ok(0);
+        }
+        let to = to.trim();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE works SET series=?2 WHERE series=?1",
+            params![from, to],
+        )?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
     // ---------- 视频优化队列 ----------
     /// 取下一个待转码的本地视频。远程路径（S3/CDN）不处理。
     pub fn next_transcode_candidate(&self) -> SqlResult<Option<(i64, String)>> {
@@ -599,5 +632,37 @@ mod tests {
             .map(|w| w.series)
             .collect();
         assert_eq!(series, vec!["城市系列", "城市系列"]);
+    }
+
+    #[test]
+    fn rename_and_clear_series_update_whole_group() {
+        let db = Database::open(std::path::Path::new(":memory:")).unwrap();
+        let a = insert(&db, "a", "video", 0);
+        let b = insert(&db, "b", "photo", 1);
+        let c = insert(&db, "c", "photo", 2);
+        db.bulk_set_series(&[a, b], "旧系列").unwrap();
+        db.bulk_set_series(&[c], "新系列").unwrap();
+
+        // 重命名到已有系列时合并两组。
+        assert_eq!(db.rename_series("旧系列", "新系列").unwrap(), 2);
+        let series: Vec<String> = db
+            .list_works(false)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.series)
+            .collect();
+        assert_eq!(series, vec!["新系列", "新系列", "新系列"]);
+
+        // 单组清空与批量清空都只影响指定作品。
+        assert_eq!(db.rename_series("新系列", "").unwrap(), 3);
+        db.bulk_set_series(&[a], "保留").unwrap();
+        assert_eq!(db.bulk_clear_series(&[b, c]).unwrap(), 2);
+        let series: Vec<String> = db
+            .list_works(false)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.series)
+            .collect();
+        assert_eq!(series, vec!["保留", "", ""]);
     }
 }
