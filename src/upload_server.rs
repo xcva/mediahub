@@ -184,16 +184,21 @@ pub async fn cleanup_all_chunks(cfg: &Config) -> usize {
 }
 
 async fn save_body(body: Body, path: &FsPath, max_bytes: u64) -> Result<u64, String> {
-    let mut file = tokio::fs::File::create(path)
+    let file = tokio::fs::File::create(path)
         .await
         .map_err(|e| format!("创建文件失败: {e}"))?;
+    // 上传流按网络分块到达，套一层用户态缓冲减少大文件落盘的 write 系统调用次数。
+    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut stream = body.into_data_stream();
     let mut written = 0u64;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("读取上传数据失败: {e}"))?;
         written += chunk.len() as u64;
         if written > max_bytes {
-            return Err(format!("文件超过上限（{}）", human_size(max_bytes)));
+            return Err(format!(
+                "文件超过上限（{}）",
+                crate::storage::human_bytes(max_bytes)
+            ));
         }
         file.write_all(&chunk)
             .await
@@ -203,14 +208,6 @@ async fn save_body(body: Body, path: &FsPath, max_bytes: u64) -> Result<u64, Str
         .await
         .map_err(|e| format!("刷新文件失败: {e}"))?;
     Ok(written)
-}
-
-fn human_size(n: u64) -> String {
-    if n >= 1024 * 1024 * 1024 {
-        format!("{:.0} GB", n as f64 / (1024.0 * 1024.0 * 1024.0))
-    } else {
-        format!("{:.0} MB", n as f64 / (1024.0 * 1024.0))
-    }
 }
 
 #[derive(Deserialize)]

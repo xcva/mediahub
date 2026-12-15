@@ -118,14 +118,16 @@ impl Database {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut created = 0usize;
-        for w in works {
-            tx.execute(
+        {
+            let mut stmt = tx.prepare(
                 "INSERT INTO works(title,full_title,media_type,category,series,year,duration,specs,description,image,images,s3_key,featured,sort_order)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-                params![w.title, w.full_title, w.media_type, w.category, w.series, w.year, w.duration, w.specs,
-                        w.desc, w.image, w.images, w.s3_key, w.featured as i32, w.sort_order],
             )?;
-            created += 1;
+            for w in works {
+                stmt.execute(params![w.title, w.full_title, w.media_type, w.category, w.series, w.year, w.duration, w.specs,
+                        w.desc, w.image, w.images, w.s3_key, w.featured as i32, w.sort_order])?;
+                created += 1;
+            }
         }
         tx.commit()?;
         Ok(created)
@@ -166,26 +168,11 @@ impl Database {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut changed = 0usize;
-        for id in ids {
-            changed += tx.execute(
-                "UPDATE works SET featured=?2 WHERE id=?1",
-                params![id, featured as i32],
-            )?;
-        }
-        tx.commit()?;
-        Ok(changed)
-    }
-
-    /// 批量设置分类标签，单事务提交，返回实际影响行数。
-    pub fn bulk_set_category(&self, ids: &[i64], category: &str) -> SqlResult<usize> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        let mut changed = 0usize;
-        for id in ids {
-            changed += tx.execute(
-                "UPDATE works SET category=?2 WHERE id=?1",
-                params![id, category],
-            )?;
+        {
+            let mut stmt = tx.prepare("UPDATE works SET featured=?2 WHERE id=?1")?;
+            for id in ids {
+                changed += stmt.execute(params![id, featured as i32])?;
+            }
         }
         tx.commit()?;
         Ok(changed)
@@ -227,11 +214,11 @@ impl Database {
         let mut ids: Vec<i64> = rows.iter().map(|(wid, _)| *wid).collect();
         ids.swap(pos, target);
         let tx = conn.transaction()?;
-        for (idx, wid) in ids.iter().enumerate() {
-            tx.execute(
-                "UPDATE works SET sort_order=?2 WHERE id=?1",
-                params![wid, idx as i32],
-            )?;
+        {
+            let mut stmt = tx.prepare("UPDATE works SET sort_order=?2 WHERE id=?1")?;
+            for (idx, wid) in ids.iter().enumerate() {
+                stmt.execute(params![wid, idx as i32])?;
+            }
         }
         tx.commit()?;
         Ok(true)
@@ -242,11 +229,11 @@ impl Database {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut changed = 0usize;
-        for id in ids {
-            changed += tx.execute(
-                "UPDATE works SET series=?2 WHERE id=?1",
-                params![id, series],
-            )?;
+        {
+            let mut stmt = tx.prepare("UPDATE works SET series=?2 WHERE id=?1")?;
+            for id in ids {
+                changed += stmt.execute(params![id, series])?;
+            }
         }
         tx.commit()?;
         Ok(changed)
@@ -299,20 +286,20 @@ impl Database {
     /// 进程重启时把上次中断的 running 任务放回队列，避免永远卡住。
     pub fn reset_interrupted_transcodes(&self) -> SqlResult<usize> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.execute(
+        conn.execute(
             "UPDATE works SET transcode_status=''
              WHERE transcode_status='running' AND s3_key LIKE 'uploads/%'",
             [],
-        )?)
+        )
     }
 
     pub fn retry_failed_transcodes(&self) -> SqlResult<usize> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.execute(
+        conn.execute(
             "UPDATE works SET transcode_status=''
              WHERE transcode_status='failed' AND s3_key LIKE 'uploads/%'",
             [],
-        )?)
+        )
     }
 
     /// 按状态统计本地视频（`uploads/%`），供后台存储面板展示。
@@ -340,8 +327,11 @@ impl Database {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut changed = 0usize;
-        for id in ids {
-            changed += tx.execute("DELETE FROM works WHERE id=?1", params![id])?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM works WHERE id=?1")?;
+            for id in ids {
+                changed += stmt.execute(params![id])?;
+            }
         }
         tx.commit()?;
         Ok(changed)

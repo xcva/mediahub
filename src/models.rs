@@ -1,5 +1,38 @@
 //! 前后端共享的数据模型（无 server-only 依赖）。
 use serde::{Deserialize, Serialize};
+use std::ops::Deref;
+use std::rc::Rc;
+
+/// 共享只读数据：跨组件传递时只增加引用计数，比较时按指针相等。
+/// Dioxus 每次父组件渲染都会克隆并比较 props，用它包一层可避免整组作品
+/// 被深拷贝或逐字段深比较。
+pub struct Shared<T>(Rc<T>);
+
+impl<T> Shared<T> {
+    pub fn new(value: T) -> Self {
+        Self(Rc::new(value))
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl<T> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Work {
@@ -33,7 +66,7 @@ impl Work {
     pub fn gallery(&self) -> Vec<String> {
         let mut list: Vec<String> = self
             .images
-            .split(|c| c == '\n' || c == '\r' || c == ',')
+            .split(['\n', '\r', ','])
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
@@ -52,6 +85,32 @@ impl Work {
             }
         }
         list
+    }
+
+    /// 组图张数，语义与 `gallery().len()` 一致，但不分配 Vec/String。
+    /// 卡片渲染每帧都会用到，避免为了显示「N 张」反复解析并克隆路径。
+    pub fn gallery_count(&self) -> usize {
+        let mut count = self
+            .images
+            .split(['\n', '\r', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .count();
+        let cover = self.image.trim();
+        if count == 0 {
+            if !cover.is_empty() {
+                count = 1;
+            }
+        } else if !cover.is_empty()
+            && !self
+                .images
+                .split(['\n', '\r', ','])
+                .map(str::trim)
+                .any(|p| p == cover)
+        {
+            count += 1;
+        }
+        count
     }
 
     /// 卡片/列表的副标题：`器材 · 年份`，自动跳过空值。
@@ -138,6 +197,21 @@ mod tests {
             vec!["c.jpg", "a.jpg", "b.jpg"]
         );
         assert_eq!(work("only.jpg", "").gallery(), vec!["only.jpg"]);
+    }
+
+    #[test]
+    fn gallery_count_matches_gallery_len() {
+        for (cover, images) in [
+            ("b.jpg", "a.jpg\nb.jpg"),
+            ("c.jpg", "a.jpg\nb.jpg"),
+            ("only.jpg", ""),
+            ("a.jpg", "a.jpg, b.jpg"),
+            ("", "a.jpg\r\nb.jpg"),
+            ("", ""),
+        ] {
+            let w = work(cover, images);
+            assert_eq!(w.gallery_count(), w.gallery().len(), "{cover:?} / {images:?}");
+        }
     }
 
     #[test]

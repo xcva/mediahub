@@ -9,11 +9,11 @@ use crate::pages::Route;
 #[component]
 pub fn LoginPage() -> Element {
     let nav = navigator();
-    let mut username = use_signal(|| String::new());
-    let mut password = use_signal(|| String::new());
+    let mut username = use_signal(String::new);
+    let mut password = use_signal(String::new);
     let mut error = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
-    let settings = use_server_future(|| public_settings())?;
+    let settings = use_server_future(public_settings)?;
 
     // 已登录直接进后台
     use_effect(move || {

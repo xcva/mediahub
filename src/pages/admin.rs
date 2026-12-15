@@ -7,7 +7,7 @@ use crate::api::{
     set_work_featured, storage_status, transcode_status, update_work, upload_asset,
 };
 use crate::components::{icon, BadgeLabel, BadgeTone, Icon};
-use crate::models::Work;
+use crate::models::{Shared, Work};
 use crate::upload::{self, fmt_bytes, fmt_eta, fmt_speed, UploadConfig, UploadStatus};
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
@@ -79,19 +79,71 @@ pub fn AdminPage() -> Element {
     let mut filter = use_signal(|| "all".to_string());
     let mut search = use_signal(String::new);
     let mut show_add = use_signal(|| false);
-    let mut editing = use_signal(|| None::<Work>);
+    let mut editing = use_signal(|| None::<Shared<Work>>);
     // 未保存状态提升到页面级：切换面板、关闭浏览器前统一拦截。
     let mut panel_dirty = use_signal(|| false);
     let mut add_dirty = use_signal(|| false);
     let mut editing_dirty = use_signal(|| false);
     let mut pending_panel = use_signal(|| None::<Panel>);
     let mut works = use_server_future(|| list_works(false))?;
-    let mut settings = use_server_future(|| get_settings())?;
+    let mut settings = use_server_future(get_settings)?;
+
+    // 作品与设置只在服务端数据变化时克隆一次；交互（搜索、选择、弹窗）直接复用
+    // Shared 指针，避免每次渲染都整表克隆并逐字段比较 props。
+    let all_works = use_memo(move || {
+        let state = works.read();
+        Shared::new(
+            state
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .cloned()
+                .unwrap_or_default(),
+        )
+    });
+    let filtered_works = use_memo(move || {
+        let state = works.read();
+        let active_filter = filter.read();
+        let query = search.read().trim().to_lowercase();
+        let list: Vec<Work> = state
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|all| {
+                all.iter()
+                    .filter(|w| {
+                        let by_type = match active_filter.as_str() {
+                            "video" => w.media_type == "video",
+                            "photo" => w.media_type == "photo",
+                            "featured" => w.featured,
+                            _ => true,
+                        };
+                        let by_query = query.is_empty()
+                            || w.title.to_lowercase().contains(&query)
+                            || w.full_title.to_lowercase().contains(&query)
+                            || w.desc.to_lowercase().contains(&query);
+                        by_type && by_query
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Shared::new(list)
+    });
+    let settings_cfg = use_memo(move || {
+        let state = settings.read();
+        Shared::new(
+            state
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .cloned()
+                .unwrap_or_default(),
+        )
+    });
+
     // 设置表单不能在读取完成前用空值初始化：否则用户只改一项就保存，
     // 会把还没加载出来的邮箱/电话/头像写成空字符串。
     let mut settings_loaded = use_signal(|| false);
     use_effect(move || {
-        if matches!(settings(), Some(Ok(_))) {
+        if matches!(&*settings.read(), Some(Ok(_))) {
             settings_loaded.set(true);
         }
     });
@@ -117,38 +169,20 @@ pub fn AdminPage() -> Element {
         };
     }
 
-    let works_state = works();
+    let works_state = works.read();
     let loading = works_state.is_none();
     let load_error = works_state
         .as_ref()
         .and_then(|r| r.as_ref().err().map(|e| e.to_string()));
-    let all: Vec<Work> = works_state
+    let all = all_works.read();
+    let filtered = filtered_works.read();
+    let cfg = settings_cfg.read();
+    let settings_error = settings
+        .read()
         .as_ref()
-        .and_then(|r| r.as_ref().ok())
-        .cloned()
-        .unwrap_or_default();
-    let cfg: HashMap<String, String> = settings()
-        .and_then(|r| r.as_ref().ok().cloned())
-        .unwrap_or_default();
-    let settings_error = settings().and_then(|r| r.err().map(|e| e.to_string()));
-    let active_filter = filter();
-    let query = search().trim().to_lowercase();
-    let filtered: Vec<&Work> = all
-        .iter()
-        .filter(|w| {
-            let by_type = match active_filter.as_str() {
-                "video" => w.media_type == "video",
-                "photo" => w.media_type == "photo",
-                "featured" => w.featured,
-                _ => true,
-            };
-            let by_query = query.is_empty()
-                || w.title.to_lowercase().contains(&query)
-                || w.full_title.to_lowercase().contains(&query)
-                || w.desc.to_lowercase().contains(&query);
-            by_type && by_query
-        })
-        .collect();
+        .and_then(|r| r.as_ref().err().map(|e| e.to_string()));
+    let active_filter = filter.read().clone();
+    let search_text = search.read().clone();
     let video_count = all.iter().filter(|w| w.media_type == "video").count();
     let photo_count = all.iter().filter(|w| w.media_type == "photo").count();
     let featured_count = all.iter().filter(|w| w.featured).count();
@@ -156,8 +190,11 @@ pub fn AdminPage() -> Element {
     // 后台保存头像后 settings 会重新拉取；这里读取信号本身，图标即时同步。
     let icon_settings = settings;
     use_effect(move || {
-        let cfg = icon_settings()
-            .and_then(|r| r.as_ref().ok().cloned())
+        let state = icon_settings.read();
+        let cfg = state
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .cloned()
             .unwrap_or_default();
         // 设置还没加载时保留模板里的 `/favicon`，不要先跳一次默认头像。
         if cfg.is_empty() {
@@ -170,14 +207,14 @@ pub fn AdminPage() -> Element {
         let version = cfg.get("avatar_version").cloned().unwrap_or_default();
         crate::pages::showcase::sync_favicon(&icon, &version);
     });
-    let owner = cfg.get("display_name").cloned().unwrap_or_else(|| "YourName".into());
+    let owner = cfg.get("display_name").map(String::as_str).unwrap_or("YourName");
     let page_title = format!("{} 的作品集", owner);
     // 上传参数来自后台「存储与上传」，所有入口共用，避免各处行为不一致。
     let upload_cfg = UploadConfig::from_settings(&cfg);
 
     // 徽章显示实际存储后端，不再展示误导性的「S3 已启用/已连接」：
     // 本地存储是真实可用的默认方式；S3 仅配置占位、上传对接未实现。
-    let backend = cfg.get("storage_backend").cloned().unwrap_or_else(|| "local".into());
+    let backend = cfg.get("storage_backend").map(String::as_str).unwrap_or("local");
     // key 随后端变化，强制 StoragePanel 重建以重新读取 cfg（避免本地状态缓存与数据库不一致）。
     let storage_key = format!("storage-{backend}");
 
@@ -291,12 +328,12 @@ pub fn AdminPage() -> Element {
                     match panel() {
                         Panel::Works => rsx! {
                             WorksPanel {
-                                all: all.clone(), filtered: filtered.iter().map(|w| (*w).clone()).collect(),
+                                all: (*all).clone(), filtered: (*filtered).clone(),
                                 filter: active_filter.clone(), video_count: video_count, photo_count: photo_count,
-                                featured_count: featured_count, search: search(), loading: loading, load_error: load_error,
+                                featured_count: featured_count, search: search_text.clone(), loading: loading, load_error: load_error,
                                 on_search: move |v: String| search.set(v),
                                 on_filter: move |f: String| filter.set(f),
-                                on_edit: move |w: Work| { editing_dirty.set(false); editing.set(Some(w)); },
+                                on_edit: move |w: Work| { editing_dirty.set(false); editing.set(Some(Shared::new(w))); },
                                 on_changed: move |_| works.restart(),
                                 on_retry: move |_| works.restart(),
                             }
@@ -304,7 +341,7 @@ pub fn AdminPage() -> Element {
                         Panel::Profile => rsx! {
                             if settings_loaded() {
                                 ProfilePanel {
-                                    cfg: cfg.clone(), upload_cfg,
+                                    cfg: (*cfg).clone(), upload_cfg,
                                     on_changed: move |_| settings.restart(),
                                     on_dirty: move |v| panel_dirty.set(v),
                                 }
@@ -318,8 +355,8 @@ pub fn AdminPage() -> Element {
                         Panel::Display => rsx! {
                             if settings_loaded() {
                                 DisplayPanel {
-                                    cfg: cfg.clone(),
-                                    samples: all.iter().take(12).cloned().collect(),
+                                    cfg: (*cfg).clone(),
+                                    works: (*all).clone(),
                                     on_changed: move |_| settings.restart(),
                                     on_dirty: move |v| panel_dirty.set(v),
                                 }
@@ -333,7 +370,7 @@ pub fn AdminPage() -> Element {
                         Panel::Storage => rsx! {
                             if settings_loaded() {
                                 StoragePanel {
-                                    key: "{storage_key}", cfg: cfg.clone(),
+                                    key: "{storage_key}", cfg: (*cfg).clone(),
                                     on_changed: move |_| settings.restart(),
                                     on_dirty: move |v| panel_dirty.set(v),
                                 }
@@ -551,8 +588,8 @@ fn ConfirmDialog(
 
 #[component]
 fn WorksPanel(
-    all: Vec<Work>,
-    filtered: Vec<Work>,
+    all: Shared<Vec<Work>>,
+    filtered: Shared<Vec<Work>>,
     filter: String,
     video_count: usize,
     photo_count: usize,
@@ -566,19 +603,21 @@ fn WorksPanel(
     on_changed: EventHandler<()>,
     on_retry: EventHandler<()>,
 ) -> Element {
-    let mut selected = use_signal(|| HashSet::<i64>::new());
+    let mut selected = use_signal(HashSet::<i64>::new);
     let mut confirming_delete = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let ids: Vec<i64> = filtered.iter().map(|w| w.id).collect();
-    let selected_count = selected().len();
-    let all_selected = !ids.is_empty() && ids.iter().all(|id| selected().contains(id));
-    let ids_for_all = ids.clone();
-    let chosen: Vec<i64> = selected().iter().copied().collect();
+    // 借读一次选中集合，避免每个复选框/全选判断都克隆整个 HashSet。
+    let selected_guard = selected.read();
+    let selected_count = selected_guard.len();
+    let all_selected = !ids.is_empty() && ids.iter().all(|id| selected_guard.contains(id));
+    let chosen: Vec<i64> = selected_guard.iter().copied().collect();
     // 每个事件闭包都要拥有自己的副本，避免 move 后重复使用同一变量。
     let chosen_featured = chosen.clone();
     let chosen_unfeatured = chosen.clone();
     let chosen_delete = chosen.clone();
     let chosen_series = chosen.clone();
+    let filtered_shared = filtered.clone();
     let mut series_input = use_signal(String::new);
     let search_label = search.trim().to_string();
     let has_query = !search_label.is_empty();
@@ -593,11 +632,7 @@ fn WorksPanel(
         if let Some(first) = same.next() {
             type_first.insert(first.id);
         }
-        if let Some(last) = all
-            .iter()
-            .filter(|w| w.media_type == media_type)
-            .last()
-        {
+        if let Some(last) = all.iter().rfind(|w| w.media_type == media_type) {
             type_last.insert(last.id);
         }
     }
@@ -775,11 +810,14 @@ fn WorksPanel(
                                             checked: all_selected,
                                             "aria-label": "全选当前筛选结果",
                                             oninput: move |e| {
-                                                let mut next = selected().clone();
-                                                for id in ids_for_all.clone() {
-                                                    if e.checked() { next.insert(id); } else { next.remove(&id); }
+                                                let mut next = selected.write();
+                                                if e.checked() {
+                                                    next.extend(ids.iter().copied());
+                                                } else {
+                                                    for id in &ids {
+                                                        next.remove(id);
+                                                    }
                                                 }
-                                                selected.set(next);
                                             },
                                         }
                                     }
@@ -813,18 +851,18 @@ fn WorksPanel(
                                         }
                                     }
                                 } else {
-                                    for w in filtered.iter() {
+                                    for (idx, w) in filtered.iter().enumerate() {
                                         WorkRow {
                                             key: "{w.id}",
-                                            checked: selected().contains(&w.id),
-                                            work: w.clone(),
+                                            works: filtered_shared.clone(),
+                                            index: idx,
+                                            checked: selected_guard.contains(&w.id),
                                             sortable: sortable,
                                             can_move_up: sortable && !type_first.contains(&w.id),
                                             can_move_down: sortable && !type_last.contains(&w.id),
                                             on_toggle: move |(id, checked): (i64, bool)| {
-                                                let mut next = selected().clone();
+                                                let mut next = selected.write();
                                                 if checked { next.insert(id); } else { next.remove(&id); }
-                                                selected.set(next);
                                             },
                                             on_move: move |(id, up): (i64, bool)| {
                                                 spawn(async move {
@@ -861,7 +899,8 @@ fn FilterBtn(text: String, active: bool, onclick: EventHandler<()>) -> Element {
 
 #[component]
 fn WorkRow(
-    work: Work,
+    works: Shared<Vec<Work>>,
+    index: usize,
     checked: bool,
     sortable: bool,
     can_move_up: bool,
@@ -872,14 +911,18 @@ fn WorkRow(
     on_changed: EventHandler<()>,
     on_error: EventHandler<String>,
 ) -> Element {
+    let work = &works[index];
     let mut featured = use_signal(|| work.featured);
     let mut confirming = use_signal(|| false);
     let work_id = work.id;
-    let work_for_edit = work.clone();
-    let work_effect = work.clone();
-    let gallery_count = work.gallery().len();
+    let works_for_effect = works.clone();
+    let gallery_count = work.gallery_count();
     let meta = work.meta_line();
-    use_effect(move || featured.set(work_effect.featured));
+    use_effect(move || {
+        if let Some(w) = works_for_effect.get(index) {
+            featured.set(w.featured);
+        }
+    });
     rsx! {
         tr { class: "hover:bg-light-surface-container-low transition-colors duration-state-change",
             td { class: "py-gutter-sm px-gutter-sm sm:px-gutter-md",
@@ -982,7 +1025,14 @@ fn WorkRow(
                     span { class: "inline-flex items-center gap-gutter-xs",
                         button {
                             class: "text-light-on-surface-variant hover:text-light-primary font-body text-label-sm sm:text-label-lg px-gutter-xs sm:px-gutter-sm py-gutter-xs rounded transition-colors duration-state-change whitespace-nowrap",
-                            onclick: move |_| on_edit.call(work_for_edit.clone()), "编辑"
+                            onclick: {
+                                let works = works.clone();
+                                move |_| {
+                                    if let Some(w) = works.get(index) {
+                                        on_edit.call(w.clone());
+                                    }
+                                }
+                            }, "编辑"
                         }
                         button {
                             class: "text-light-on-surface-variant hover:text-light-error font-body text-label-sm sm:text-label-lg px-gutter-xs sm:px-gutter-sm py-gutter-xs rounded transition-colors duration-state-change whitespace-nowrap",
@@ -997,7 +1047,7 @@ fn WorkRow(
 
 #[component]
 fn ProfilePanel(
-    cfg: HashMap<String, String>,
+    cfg: Shared<HashMap<String, String>>,
     upload_cfg: UploadConfig,
     on_changed: EventHandler<()>,
     on_dirty: EventHandler<bool>,
@@ -1017,28 +1067,28 @@ fn ProfilePanel(
     let mut baseline = use_signal(|| (
         display_name(), title(), phone(), wechat(), email(), avatar(),
     ));
-    let uploading = upload_status().active;
+    let uploading = upload_status.read().active;
     let default_avatar = "assets/img/avatar.jpg";
 
-    let dirty_value = || {
-        let b = baseline();
-        display_name() != b.0
-            || title() != b.1
-            || phone() != b.2
-            || wechat() != b.3
-            || email() != b.4
-            || avatar() != b.5
+    // 只借读比较，不克隆各输入框的字符串。
+    let dirty = {
+        let b = baseline.read();
+        *display_name.read() != b.0
+            || *title.read() != b.1
+            || *phone.read() != b.2
+            || *wechat.read() != b.3
+            || *email.read() != b.4
+            || *avatar.read() != b.5
     };
-    let dirty = dirty_value();
 
     use_effect(move || {
-        let b = baseline();
-        let dirty = display_name() != b.0
-            || title() != b.1
-            || phone() != b.2
-            || wechat() != b.3
-            || email() != b.4
-            || avatar() != b.5;
+        let b = baseline.read();
+        let dirty = *display_name.read() != b.0
+            || *title.read() != b.1
+            || *phone.read() != b.2
+            || *wechat.read() != b.3
+            || *email.read() != b.4
+            || *avatar.read() != b.5;
         on_dirty.call(dirty);
     });
 
@@ -1066,7 +1116,7 @@ fn ProfilePanel(
                                             disabled: uploading,
                                             class: "sr-only",
                                             onchange: move |e: Event<FormData>| {
-                                                if upload_status().active { return; }
+                                                if upload_status.read().active { return; }
                                                 let files = e.files();
                                                 if let Some(file) = files.into_iter().next() {
                                                     avatar_error.set(None);
@@ -1217,8 +1267,8 @@ fn Field(label: &'static str, value: String, on_input: EventHandler<String>) -> 
 
 #[component]
 fn DisplayPanel(
-    cfg: HashMap<String, String>,
-    samples: Vec<Work>,
+    cfg: Shared<HashMap<String, String>>,
+    works: Shared<Vec<Work>>,
     on_changed: EventHandler<()>,
     on_dirty: EventHandler<bool>,
 ) -> Element {
@@ -1231,30 +1281,34 @@ fn DisplayPanel(
     let mut save_error = use_signal(|| None::<String>);
     let mut baseline = use_signal(|| (columns(), show_videos(), show_photos(), minimal()));
 
-    let current = (columns(), show_videos(), show_photos(), minimal());
-    let dirty = current != baseline();
+    let cols_now = columns.read().clone();
+    let show_v = *show_videos.read();
+    let show_p = *show_photos.read();
+    let minimal_now = *minimal.read();
+    let dirty = {
+        let b = baseline.read();
+        cols_now != b.0 || show_v != b.1 || show_p != b.2 || minimal_now != b.3
+    };
     use_effect(move || {
-        let b = baseline();
-        let dirty = columns() != b.0
-            || show_videos() != b.1
-            || show_photos() != b.2
-            || minimal() != b.3;
+        let b = baseline.read();
+        let dirty = *columns.read() != b.0
+            || *show_videos.read() != b.1
+            || *show_photos.read() != b.2
+            || *minimal.read() != b.3;
         on_dirty.call(dirty);
     });
 
-    // 预览只展示当前设置下会出现的作品，最多 8 个；没有作品时画占位块。
-    let preview: Vec<Work> = samples
+    // 预览只借用当前设置下会出现的作品，最多 8 个；没有作品时画占位块。
+    let preview: Vec<(&Work, String)> = works
         .iter()
-        .filter(|w| {
-            (w.media_type == "video" && show_videos())
-                || (w.media_type != "video" && show_photos())
-        })
+        .take(12)
+        .filter(|w| (w.media_type == "video" && show_v) || (w.media_type != "video" && show_p))
         .take(8)
-        .cloned()
+        .map(|w| (w, if minimal_now { String::new() } else { w.meta_line() }))
         .collect();
-    let preview_cols = columns().parse::<usize>().unwrap_or(4).clamp(2, 4);
+    let preview_cols = cols_now.parse::<usize>().unwrap_or(4).clamp(2, 4);
     let preview_style = format!("grid-template-columns: repeat({preview_cols}, minmax(0, 1fr));");
-    let card_mode_label = if minimal() { "极简" } else { "完整信息" };
+    let card_mode_label = if minimal_now { "极简" } else { "完整信息" };
     let public_href = crate::pages::showcase::asset("");
 
     rsx! {
@@ -1273,7 +1327,7 @@ fn DisplayPanel(
                                 for c in ["2", "3", "4"] {
                                     button {
                                         r#type: "button",
-                                        class: if columns() == c { "px-gutter-md py-gutter-xs rounded bg-light-surface-container-lowest text-light-primary shadow-sm font-body text-label-lg" } else { "px-gutter-md py-gutter-xs rounded text-light-on-surface-variant font-body text-label-lg" },
+                                        class: if cols_now == c { "px-gutter-md py-gutter-xs rounded bg-light-surface-container-lowest text-light-primary shadow-sm font-body text-label-lg" } else { "px-gutter-md py-gutter-xs rounded text-light-on-surface-variant font-body text-label-lg" },
                                         onclick: move |_| { saved.set(false); columns.set(c.to_string()); },
                                         "{c} 列"
                                     }
@@ -1281,9 +1335,9 @@ fn DisplayPanel(
                             }
                         }
                     }
-                    SwitchRow { title: "显示视频作品区块", desc: "在首页展示 16:9 横版视频卡片", value: show_videos(), on_toggle: move |v| { saved.set(false); show_videos.set(v); } }
-                    SwitchRow { title: "显示平面摄影区块", desc: "在首页展示 16:10 照片作品卡片", value: show_photos(), on_toggle: move |v| { saved.set(false); show_photos.set(v); } }
-                    SwitchRow { title: "极简卡片", desc: "隐藏器材与年份说明，只保留作品标题", value: minimal(), on_toggle: move |v| { saved.set(false); minimal.set(v); } }
+                    SwitchRow { title: "显示视频作品区块", desc: "在首页展示 16:9 横版视频卡片", value: show_v, on_toggle: move |v| { saved.set(false); show_videos.set(v); } }
+                    SwitchRow { title: "显示平面摄影区块", desc: "在首页展示 16:10 照片作品卡片", value: show_p, on_toggle: move |v| { saved.set(false); show_photos.set(v); } }
+                    SwitchRow { title: "极简卡片", desc: "隐藏器材与年份说明，只保留作品标题", value: minimal_now, on_toggle: move |v| { saved.set(false); minimal.set(v); } }
                 }
 
                 // 即时预览：调整列数、开关后不用保存再切前台确认。
@@ -1317,7 +1371,7 @@ fn DisplayPanel(
                         div {
                             class: "grid gap-2",
                             style: "{preview_style}",
-                            for w in preview {
+                            for (w, meta) in preview {
                                 div { class: "flex flex-col gap-1 min-w-0",
                                     div { class: "aspect-[4/3] rounded overflow-hidden bg-light-surface-container border border-light-outline-variant",
                                         img {
@@ -1331,8 +1385,8 @@ fn DisplayPanel(
                                         }
                                     }
                                     span { class: "font-label text-label-sm text-light-on-surface truncate", "{w.title}" }
-                                    if !minimal() && !w.meta_line().is_empty() {
-                                        span { class: "font-label text-label-sm text-light-on-surface-variant truncate", "{w.meta_line()}" }
+                                    if !meta.is_empty() {
+                                        span { class: "font-label text-label-sm text-light-on-surface-variant truncate", "{meta}" }
                                     }
                                 }
                             }
@@ -1412,14 +1466,13 @@ fn SwitchRow(title: &'static str, desc: &'static str, value: bool, on_toggle: Ev
 
 #[component]
 fn StoragePanel(
-    cfg: HashMap<String, String>,
+    cfg: Shared<HashMap<String, String>>,
     on_changed: EventHandler<()>,
     on_dirty: EventHandler<bool>,
 ) -> Element {
     // backend 从 cfg 初始化；切换后父组件 restart settings 刷新 cfg，
     // 调用处用 key=backend 让本组件重建，signal 随之重新读取，保持与数据库一致。
-    let backend = cfg.get("storage_backend").cloned().unwrap_or_else(|| "local".into());
-    let is_local = backend == "local";
+    let is_local = cfg.get("storage_backend").map(String::as_str).unwrap_or("local") == "local";
     let mut endpoint = use_signal(|| cfg.get("s3_endpoint").cloned().unwrap_or_default());
     let mut bucket = use_signal(|| cfg.get("s3_bucket").cloned().unwrap_or_default());
     let mut access_key = use_signal(|| cfg.get("s3_access_key").cloned().unwrap_or_default());
@@ -1462,31 +1515,32 @@ fn StoragePanel(
     // 上次保存后的表单快照：切换面板或关闭页面前据此提示未保存修改。
     let mut baseline = use_signal(|| StorageForm::from_cfg(&cfg));
 
-    let current_form = StorageForm {
-        endpoint: endpoint(),
-        bucket: bucket(),
-        access_key: access_key(),
-        secret_key: secret_key(),
-        cdn: cdn(),
-        photo_prefix: photo_prefix(),
-        video_prefix: video_prefix(),
-        chunk_mb: chunk_mb(),
-        parallel: parallel(),
-        video_transcode: video_transcode(),
+    // 借读比较是否有未保存修改，避免每次渲染都构造一份带 10 个 String 的表单快照。
+    let dirty = {
+        let b = baseline.read();
+        *endpoint.read() != b.endpoint
+            || *bucket.read() != b.bucket
+            || *access_key.read() != b.access_key
+            || *secret_key.read() != b.secret_key
+            || *cdn.read() != b.cdn
+            || *photo_prefix.read() != b.photo_prefix
+            || *video_prefix.read() != b.video_prefix
+            || *chunk_mb.read() != b.chunk_mb
+            || *parallel.read() != b.parallel
+            || *video_transcode.read() != b.video_transcode
     };
-    let dirty = current_form != baseline();
     use_effect(move || {
-        let b = baseline();
-        let dirty = endpoint() != b.endpoint
-            || bucket() != b.bucket
-            || access_key() != b.access_key
-            || secret_key() != b.secret_key
-            || cdn() != b.cdn
-            || photo_prefix() != b.photo_prefix
-            || video_prefix() != b.video_prefix
-            || chunk_mb() != b.chunk_mb
-            || parallel() != b.parallel
-            || video_transcode() != b.video_transcode;
+        let b = baseline.read();
+        let dirty = *endpoint.read() != b.endpoint
+            || *bucket.read() != b.bucket
+            || *access_key.read() != b.access_key
+            || *secret_key.read() != b.secret_key
+            || *cdn.read() != b.cdn
+            || *photo_prefix.read() != b.photo_prefix
+            || *video_prefix.read() != b.video_prefix
+            || *chunk_mb.read() != b.chunk_mb
+            || *parallel.read() != b.parallel
+            || *video_transcode.read() != b.video_transcode;
         on_dirty.call(dirty);
     });
 
@@ -1516,50 +1570,54 @@ fn StoragePanel(
         });
     }
 
-    let st = status();
-    let dir = st.as_ref().and_then(|m| m.get("dir").cloned()).unwrap_or_default();
-    let files = st.as_ref().and_then(|m| m.get("files").cloned()).unwrap_or_else(|| "0".into());
+    // 每个状态只借读一次，避免同一份 HashMap 在一帧里被反复克隆。
+    let st = status.read();
+    let dir = st.as_ref().and_then(|m| m.get("dir")).map(String::as_str).unwrap_or("");
+    let files = st.as_ref().and_then(|m| m.get("files")).map(String::as_str).unwrap_or("0");
     let used = st
         .as_ref()
-        .and_then(|m| m.get("bytes").cloned())
+        .and_then(|m| m.get("bytes"))
         .and_then(|v| v.parse::<u64>().ok())
         .map(fmt_bytes)
         .unwrap_or_else(|| "0 B".into());
     let chunk_files = st
         .as_ref()
-        .and_then(|m| m.get("chunk_files").cloned())
-        .unwrap_or_else(|| "0".into());
+        .and_then(|m| m.get("chunk_files"))
+        .map(String::as_str)
+        .unwrap_or("0");
     let chunk_bytes = st
         .as_ref()
-        .and_then(|m| m.get("chunk_bytes").cloned())
+        .and_then(|m| m.get("chunk_bytes"))
         .and_then(|v| v.parse::<u64>().ok())
         .map(fmt_bytes)
         .unwrap_or_else(|| "0 B".into());
 
-    let orphan_files = orphans()
+    let orphans_guard = orphans.read();
+    let orphan_files = orphans_guard
         .as_ref()
-        .and_then(|m| m.get("files").cloned())
-        .unwrap_or_else(|| "0".into());
-    let orphan_bytes = orphans()
+        .and_then(|m| m.get("files"))
+        .map(String::as_str)
+        .unwrap_or("0");
+    let orphan_bytes = orphans_guard
         .as_ref()
-        .and_then(|m| m.get("bytes").cloned())
+        .and_then(|m| m.get("bytes"))
         .and_then(|v| v.parse::<u64>().ok())
         .map(fmt_bytes)
         .unwrap_or_else(|| "0 B".into());
-    let orphan_summary = orphans()
+    let orphan_summary = orphans_guard
         .as_ref()
-        .and_then(|m| m.get("summary").cloned())
-        .unwrap_or_default();
-    let ffmpeg_line = transcode()
-        .as_ref()
-        .and_then(|m| m.get("ffmpeg").cloned())
-        .unwrap_or_default();
+        .and_then(|m| m.get("summary"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let tc = transcode.read();
+    let ffmpeg_line = tc.as_ref().and_then(|m| m.get("ffmpeg")).map(String::as_str).unwrap_or("");
     let ffmpeg_ok = !ffmpeg_line.is_empty();
-    let tc_pending = transcode().as_ref().and_then(|m| m.get("pending").cloned()).unwrap_or_else(|| "0".into());
-    let tc_running = transcode().as_ref().and_then(|m| m.get("running").cloned()).unwrap_or_else(|| "0".into());
-    let tc_done = transcode().as_ref().and_then(|m| m.get("done").cloned()).unwrap_or_else(|| "0".into());
-    let tc_failed = transcode().as_ref().and_then(|m| m.get("failed").cloned()).unwrap_or_else(|| "0".into());
-    let tc_desc: &'static str = if video_transcode() {
+    let tc_pending = tc.as_ref().and_then(|m| m.get("pending")).map(String::as_str).unwrap_or("0");
+    let tc_running = tc.as_ref().and_then(|m| m.get("running")).map(String::as_str).unwrap_or("0");
+    let tc_done = tc.as_ref().and_then(|m| m.get("done")).map(String::as_str).unwrap_or("0");
+    let tc_failed = tc.as_ref().and_then(|m| m.get("failed")).map(String::as_str).unwrap_or("0");
+    let video_transcode_now = *video_transcode.read();
+    let tc_desc: &'static str = if video_transcode_now {
         "已开启；已有与后续本地视频都会逐个排队处理"
     } else {
         "已关闭；暂停队列，已生成的优化版本仍继续使用"
@@ -1714,7 +1772,7 @@ fn StoragePanel(
                             if scanning_orphans() { "扫描中…" } else { "扫描未引用文件" }
                         }
                     }
-                    if orphans().is_some() {
+                    if orphans_guard.is_some() {
                         div { class: "grid grid-cols-2 gap-gutter-sm",
                             div { class: "rounded bg-light-surface-container-low px-gutter-sm py-gutter-xs",
                                 div { class: "font-label text-label-sm text-light-on-surface-variant", "可清理文件" }
@@ -1796,7 +1854,7 @@ fn StoragePanel(
                 SwitchRow {
                     title: "自动优化本地视频",
                     desc: tc_desc,
-                    value: video_transcode(),
+                    value: video_transcode_now,
                     on_toggle: move |v| { saved.set(false); video_transcode.set(v); },
                 }
                 if tc_failed != "0" {
@@ -1988,7 +2046,7 @@ async fn upload_group_files(
     let total: u64 = files.iter().map(|f| f.size()).sum();
     let count = files.len();
     status.set(UploadStatus::start(count, total));
-    let mut next = parse_paths(&images());
+    let mut next = parse_paths(&images.read());
     let mut sent = 0u64;
     for (i, file) in files.into_iter().enumerate() {
         let size = file.size();
@@ -2005,8 +2063,8 @@ async fn upload_group_files(
             }
         }
     }
-    if !status().failed {
-        let mut st = status();
+    let mut st = status();
+    if !st.failed {
         st.finish();
         status.set(st);
     }
@@ -2027,8 +2085,8 @@ fn ImageGroupEditor(
     let mut dragging_file = use_signal(|| false);
     // 点击封面/缩略图打开大图预览，避免在网格里看不清照片。
     let mut preview = use_signal(|| None::<usize>);
-    let paths = parse_paths(&images());
-    let uploading = status().active;
+    let paths = parse_paths(&images.read());
+    let uploading = status.read().active;
 
     rsx! {
         div {
@@ -2082,7 +2140,7 @@ fn ImageGroupEditor(
                             r#type: "file", accept: "image/*", multiple: true, class: "sr-only",
                             disabled: uploading,
                             onchange: move |e: Event<FormData>| {
-                                if status().active { return; }
+                                if status.read().active { return; }
                                 let files = e.files();
                                 if files.is_empty() { return; }
                                 spawn(async move {
@@ -2129,7 +2187,7 @@ fn ImageGroupEditor(
                                 let from = drag_from().or_else(|| e.data_transfer().get_as_text().and_then(|s| s.parse().ok()));
                                 if let Some(from) = from {
                                     if from != i {
-                                        let mut next = parse_paths(&images());
+                                        let mut next = parse_paths(&images.read());
                                         let item = next.remove(from);
                                         next.insert(i, item);
                                         set_group(images, cover, next);
@@ -2200,7 +2258,7 @@ fn ImageGroupEditor(
                                         title: "设为封面",
                                         disabled: uploading,
                                         onclick: move |_| {
-                                            let mut next = parse_paths(&images());
+                                            let mut next = parse_paths(&images.read());
                                             let item = next.remove(i);
                                             next.insert(0, item);
                                             set_group(images, cover, next);
@@ -2217,7 +2275,7 @@ fn ImageGroupEditor(
                                             title: "向前移动",
                                             disabled: uploading,
                                             onclick: move |_| {
-                                                let mut next = parse_paths(&images());
+                                                let mut next = parse_paths(&images.read());
                                                 next.swap(i, i - 1);
                                                 set_group(images, cover, next);
                                             },
@@ -2230,7 +2288,7 @@ fn ImageGroupEditor(
                                         title: "移除这张",
                                         disabled: uploading,
                                         onclick: move |_| {
-                                            let mut next = parse_paths(&images());
+                                            let mut next = parse_paths(&images.read());
                                             next.remove(i);
                                             set_group(images, cover, next);
                                             preview.set(None);
@@ -2244,7 +2302,7 @@ fn ImageGroupEditor(
                                             title: "向后移动",
                                             disabled: uploading,
                                             onclick: move |_| {
-                                                let mut next = parse_paths(&images());
+                                                let mut next = parse_paths(&images.read());
                                                 next.swap(i, i + 1);
                                                 set_group(images, cover, next);
                                             },
@@ -2328,7 +2386,7 @@ fn ImageGroupEditor(
                                         onclick: move |e: Event<MouseData>| {
                                             e.stop_propagation();
                                             if uploading { return; }
-                                            let mut next = parse_paths(&images());
+                                            let mut next = parse_paths(&images.read());
                                             let item = next.remove(idx);
                                             next.insert(0, item);
                                             set_group(images, cover, next);
@@ -2364,20 +2422,20 @@ fn AddWorkModal(
     let mut dragging = use_signal(|| false);
 
     // ---- 手动录入 Tab 状态 ----
-    let mut m_title = use_signal(|| String::new());
+    let mut m_title = use_signal(String::new);
     let mut m_media_type = use_signal(|| "video".to_string());
-    let mut m_series = use_signal(|| String::new());
+    let mut m_series = use_signal(String::new);
     let mut m_s3_key = use_signal(|| "videos/new-upload.mp4".to_string());
     let mut m_image = use_signal(|| "assets/img/video_commercial_studio.jpg".to_string());
-    let m_images = use_signal(|| String::new());
+    let m_images = use_signal(String::new);
     let mut manual_err = use_signal(|| None::<String>);
     let group_status = use_signal(UploadStatus::default);
     // 上传 Tab 的系列名：本批图片/视频统一归入该系列。
-    let mut upload_series = use_signal(|| String::new());
+    let mut upload_series = use_signal(String::new);
 
     // 上传中禁止关闭弹窗：组件卸载会取消 Dioxus 的 spawn 任务，
     // 留下写到一半的分片与无法回收的内存。
-    let busy = upload_status().active || group_status().active;
+    let busy = upload_status.read().active || group_status.read().active;
     let mut confirm_close = use_signal(|| false);
 
     // 上传 Tab 是自动入库，不产生「未保存修改」；手动录入则参与离开提醒。
@@ -2510,10 +2568,13 @@ fn AddWorkModal(
                     // ===== 手动录入 Tab：按媒体路径填单个作品 =====
                     form { class: "flex flex-col gap-gutter-lg", onsubmit: move |e| {
                         e.prevent_default();
-                        if group_status().active { return; }
+                        if group_status.read().active { return; }
                         let t = m_title();
-                        let group = parse_paths(&m_images());
-                        let cover = group.first().cloned().unwrap_or_else(|| m_image());
+                        let group = parse_paths(&m_images.read());
+                        let cover = match group.first() {
+                            Some(path) => path.clone(),
+                            None => m_image(),
+                        };
                         let media_type = m_media_type();
                         let series = m_series().trim().to_string();
                         let w = Work {
@@ -2569,19 +2630,19 @@ fn AddWorkModal(
                         }
                         if let Some(e) = manual_err() { p { class: "text-light-error font-body text-body-md", "{e}" } }
                         div { class: "flex flex-wrap items-center justify-end gap-gutter-sm border-t border-light-outline-variant pt-gutter-md",
-                            if group_status().active {
+                            if group_status.read().active {
                                 span { class: "font-label text-label-sm text-light-on-surface-variant mr-auto", "照片上传中，完成后即可添加作品" }
                             }
                             button {
                                 r#type: "button",
-                                disabled: group_status().active,
+                                disabled: group_status.read().active,
                                 class: "px-gutter-md py-gutter-xs rounded border border-light-outline-variant text-light-on-surface-variant hover:text-light-on-surface font-body text-label-lg disabled:opacity-40",
                                 onclick: move |_| request_close(),
                                 "取消"
                             }
                             button {
                                 r#type: "submit",
-                                disabled: group_status().active,
+                                disabled: group_status.read().active,
                                 class: "px-gutter-md py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-lg disabled:opacity-60",
                                 "添加作品"
                             }
@@ -2784,8 +2845,8 @@ async fn upload_and_commit(
         }
     }
     // 没有可入库文件（例如全部为空）时也要结束进度状态。
-    if !status().failed {
-        let mut st = status();
+    let mut st = status();
+    if !st.failed {
         st.finish();
         status.set(st);
     }
@@ -2793,7 +2854,7 @@ async fn upload_and_commit(
 
 #[component]
 fn EditWorkModal(
-    work: Work,
+    work: Shared<Work>,
     upload_cfg: UploadConfig,
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
@@ -2808,7 +2869,7 @@ fn EditWorkModal(
     let mut err = use_signal(|| None::<String>);
     let mut confirm_close = use_signal(|| false);
     let upload_status = use_signal(UploadStatus::default);
-    let busy = upload_status().active;
+    let busy = upload_status.read().active;
 
     // 与打开时的作品快照比较，驱动后台的未保存守卫。
     let original = work.clone();
@@ -2829,7 +2890,7 @@ fn EditWorkModal(
     });
 
     let textarea_class = "w-full rounded border border-light-outline-variant bg-light-surface text-light-on-surface font-body text-body-md px-gutter-md py-gutter-sm focus:border-light-primary outline-none";
-    let photo_count = parse_paths(&images()).len();
+    let photo_count = parse_paths(&images.read()).len();
     let media_label = if work.media_type == "video" { "视频作品" } else { "照片作品" };
 
     rsx! {
@@ -2878,9 +2939,12 @@ fn EditWorkModal(
 
                 form { class: "flex-1 min-h-0 flex flex-col", onsubmit: move |e| {
                     e.prevent_default();
-                    if upload_status().active { return; }
-                    let group = parse_paths(&images());
-                    let cover = group.first().cloned().unwrap_or_else(|| image());
+                    if upload_status.read().active { return; }
+                    let group = parse_paths(&images.read());
+                    let cover = match group.first() {
+                        Some(path) => path.clone(),
+                        None => image(),
+                    };
                     let name = title();
                     let long_name = full_title();
                     let updated = Work {
@@ -2890,7 +2954,7 @@ fn EditWorkModal(
                         desc: desc(),
                         image: cover,
                         images: group.join("\n"),
-                        ..work.clone()
+                        ..(*work).clone()
                     };
                     spawn(async move {
                         match update_work(updated).await {
@@ -2964,7 +3028,7 @@ fn EditWorkModal(
 
                     // 固定底部：错误、上传状态与保存操作始终可见。
                     div { class: "shrink-0 flex flex-wrap items-center justify-end gap-gutter-sm px-gutter-md sm:px-gutter-lg py-gutter-sm border-t border-light-outline-variant bg-light-surface-container-lowest",
-                        if upload_status().active {
+                        if upload_status.read().active {
                             span { class: "font-label text-label-sm text-light-on-surface-variant mr-auto", "照片上传中，完成前请勿关闭弹窗" }
                         } else if let Some(e) = err() {
                             span { class: "font-body text-body-md text-light-error mr-auto", "{e}" }
@@ -2978,7 +3042,7 @@ fn EditWorkModal(
                             disabled: busy,
                             class: "px-gutter-md py-gutter-xs rounded border border-light-outline-variant text-light-on-surface-variant hover:text-light-on-surface font-body text-label-lg disabled:opacity-40",
                             onclick: move |_| {
-                                if upload_status().active { return; }
+                                if upload_status.read().active { return; }
                                 if dirty { confirm_close.set(true); } else { on_close.call(()); }
                             },
                             "取消"

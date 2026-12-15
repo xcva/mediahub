@@ -142,7 +142,7 @@ pub fn fmt_eta(remaining: u64, speed: u64) -> String {
     if speed == 0 || remaining == 0 {
         return String::new();
     }
-    let secs = (remaining + speed - 1) / speed;
+    let secs = remaining.div_ceil(speed);
     if secs < 60 {
         format!("约剩 {secs} 秒")
     } else if secs < 3600 {
@@ -698,12 +698,11 @@ async fn upload_chunked(
 
     let size = file.size();
     let chunk_bytes = cfg.chunk_bytes.max(1);
-    let total_chunks = ((size + chunk_bytes - 1) / chunk_bytes) as usize;
+    let total_chunks = size.div_ceil(chunk_bytes) as usize;
     let uid = new_upload_id().await;
     let meter = Meter::new(status, base, 0, size);
     meter.add(0, true);
 
-    let done_bytes = Rc::new(Cell::new(0u64));
     let first_err = Rc::new(std::cell::RefCell::new(None::<String>));
 
     futures_util::stream::iter(0..total_chunks)
@@ -711,7 +710,6 @@ async fn upload_chunked(
             let uid = uid.clone();
             let name = name.to_string();
             let meter = meter.clone();
-            let done_bytes = done_bytes.clone();
             let first_err = first_err.clone();
             async move {
                 if first_err.borrow().is_some() {
@@ -752,8 +750,6 @@ async fn upload_chunked(
                         if prev < len {
                             meter.add(len - prev, false);
                         }
-                        let sent = done_bytes.get() + len;
-                        done_bytes.set(sent);
                     }
                     Err(e) => {
                         *first_err.borrow_mut() = Some(format!("{name} 分片 {}/{total_chunks} 上传失败：{e}", i + 1));
@@ -763,10 +759,11 @@ async fn upload_chunked(
         })
         .await;
 
-    if let Some(e) = first_err.borrow().as_ref() {
+    let first_err = first_err.borrow_mut().take();
+    if let Some(e) = first_err {
         let abort_url = api_url(&format!("api/upload/abort/{uid}"));
         let _ = xhr_put(abort_url, Rc::new(Vec::new()), Rc::new(|_| {})).await;
-        return Err(e.clone());
+        return Err(e);
     }
 
     meter.finish_file();

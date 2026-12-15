@@ -94,7 +94,6 @@ async fn main() {
     // 注入进程级共享状态（server functions 从全局读取）
     api::init_auth_state(auth.clone());
 
-    tracing_subscriber_init();
     tracing::info!("MediaHub 启动: {}  base_path={:?}", cfg.addr, cfg.base_path);
 
     let serve_cfg = dioxus_server::ServeConfig::new();
@@ -144,8 +143,8 @@ async fn main() {
             .route(
                 &bp,
                 axum::routing::get(move || {
-                    let target: &'static str = Box::leak(redirect_to.clone().into_boxed_str());
-                    async move { axum::response::Redirect::temporary(target) }
+                    let target = redirect_to.clone();
+                    async move { axum::response::Redirect::temporary(&target) }
                 }),
             )
     };
@@ -283,11 +282,6 @@ fn is_hashed_asset(path: &str) -> bool {
     path.contains("/assets/")
         && path.contains("-dxh")
         && (path.ends_with(".js") || path.ends_with(".wasm"))
-}
-
-#[cfg(feature = "server")]
-fn tracing_subscriber_init() {
-    // 已由 dioxus 服务器初始化日志；这里只在需要时补一行
 }
 
 #[cfg(not(feature = "server"))]

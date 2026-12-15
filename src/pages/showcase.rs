@@ -1,7 +1,7 @@
 //! 公开作品集页：还原设计稿的横版画廊 + 详情弹窗。
 use crate::api::{list_works, public_settings};
 use crate::components::{icon, BadgeTone, Icon};
-use crate::models::Work;
+use crate::models::{Shared, Work};
 use dioxus::prelude::*;
 
 /// 把原始 base path 规范化为 `/xxx` 或空串。
@@ -17,8 +17,9 @@ fn normalize(raw: &str) -> String {
 ///   - 浏览器（wasm）：读 index.html 的 <meta name="DIOXUS_ASSET_ROOT" content="/portfolio">，
 ///     该 meta 由容器 entrypoint 在启动时按 BASE_PATH 注入。
 ///   - 服务端（SSR）：读进程环境变量 BASE_PATH。
-/// 结果缓存一次，避免每次 asset() 调用都查 DOM。
-pub(crate) fn runtime_base_path() -> String {
+///
+/// 结果缓存一次并返回静态引用，避免每次 asset()/thumb() 调用都克隆 base path。
+pub(crate) fn runtime_base_path() -> &'static str {
     use std::sync::OnceLock;
     static BASE: OnceLock<String> = OnceLock::new();
     BASE.get_or_init(|| {
@@ -31,7 +32,7 @@ pub(crate) fn runtime_base_path() -> String {
             normalize(&std::env::var("BASE_PATH").unwrap_or_default())
         }
     })
-    .clone()
+    .as_str()
 }
 
 /// 公开设置的会话级缓存：页面切换/重新拉取时先用上一次成功的值，
@@ -72,8 +73,8 @@ pub fn asset(path: &str) -> String {
 }
 
 /// 是否能走服务端缩略图：仅本地 jpg/png/webp。GIF 保留动画，直接回源。
-fn thumbable(path: &str) -> bool {
-    let p = path.trim().trim_start_matches("./").trim_start_matches('/');
+/// 入参需已去掉首尾空白、`./` 与前导 `/`。
+fn thumbable(p: &str) -> bool {
     if !(p.starts_with("uploads/") || p.starts_with("assets/img/")) {
         return false;
     }
@@ -87,26 +88,45 @@ pub fn thumb(path: &str, width: u32) -> String {
     if !thumbable(p) {
         return asset(path);
     }
-    asset(&format!("thumbs/{width}/{p}"))
+    let base = runtime_base_path();
+    let base = base.trim_matches('/');
+    if base.is_empty() {
+        format!("/thumbs/{width}/{p}")
+    } else {
+        format!("/{base}/thumbs/{width}/{p}")
+    }
 }
 
 /// 响应式候选：480 / 960 / 1600 三档；浏览器按容器与 DPR 只下载合适的一档。
 pub fn thumb_srcset(path: &str) -> String {
-    if !thumbable(path) {
+    let p = path.trim().trim_start_matches("./").trim_start_matches('/');
+    if !thumbable(p) {
         return String::new();
     }
-    format!(
-        "{} 480w, {} 960w, {} 1600w",
-        thumb(path, 480),
-        thumb(path, 960),
-        thumb(path, 1600)
-    )
+    // 一次拼接三档，避免连续调用三次 thumb() 带来的重复规范化与临时字符串。
+    let base = runtime_base_path();
+    let base = base.trim_matches('/');
+    if base.is_empty() {
+        format!("/thumbs/480/{p} 480w, /thumbs/960/{p} 960w, /thumbs/1600/{p} 1600w")
+    } else {
+        format!("/{base}/thumbs/480/{p} 480w, /{base}/thumbs/960/{p} 960w, /{base}/thumbs/1600/{p} 1600w")
+    }
+}
+
+/// 首页作品视图：视频/照片列表与各自的系列分组（组内保存的是列表下标）。
+#[derive(Clone, PartialEq)]
+struct ShowcaseData {
+    total: usize,
+    videos: Shared<Vec<Work>>,
+    photos: Shared<Vec<Work>>,
+    video_series: Shared<Vec<(String, Vec<usize>)>>,
+    photo_series: Shared<Vec<(String, Vec<usize>)>>,
 }
 
 #[component]
 pub fn Showcase() -> Element {
     let works_future = use_server_future(|| list_works(true))?;
-    let settings_future = use_server_future(|| public_settings())?;
+    let settings_future = use_server_future(public_settings)?;
     let mut selected = use_signal(|| None::<Work>);
     let mut photo_index = use_signal(|| 0usize);
     let mut photo_dir = use_signal(|| "next");
@@ -135,29 +155,47 @@ pub fn Showcase() -> Element {
         let _ = dioxus::document::eval(&js);
     });
 
-    // memo 化派生数据：服务端结果不变时避免每次交互（弹窗、轮播、切换）
-    // 都重复 clone 整个作品列表与设置表。
-    let works = use_memo(move || {
-        works_future()
-            .and_then(|r| r.as_ref().ok().cloned())
-            .unwrap_or_default()
+    // 派生数据只随作品列表变化重算一次：视频/照片分组与系列索引共享同一份 Rc，
+    // 交互（弹窗翻页、轮播、切换系列）时不再重复克隆整组作品。
+    let data = use_memo(move || {
+        let state = works_future.read();
+        let works = state
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let videos: Vec<Work> = works.iter().filter(|w| w.media_type == "video").cloned().collect();
+        let photos: Vec<Work> = works.iter().filter(|w| w.media_type == "photo").cloned().collect();
+        let video_series = group_by_series(&videos, "其他视频");
+        let photo_series = group_by_series(&photos, "其他照片");
+        ShowcaseData {
+            total: works.len(),
+            videos: Shared::new(videos),
+            photos: Shared::new(photos),
+            video_series: Shared::new(video_series),
+            photo_series: Shared::new(photo_series),
+        }
     });
     let live_cfg = use_memo(move || {
-        settings_future()
-            .and_then(|r| r.as_ref().ok().cloned())
+        let state = settings_future.read();
+        state
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .cloned()
             .unwrap_or_default()
     });
 
     // 记住最后一次成功读取的设置。重新拉取或页面切换时 live_cfg 会短暂为空，
     // 此时继续用缓存渲染，邮箱/电话不会突然消失。
     use_effect(move || {
-        if let Some(Ok(cfg)) = settings_future() {
+        let state = settings_future.read();
+        if let Some(Ok(cfg)) = state.as_ref() {
             if cfg.is_empty() {
                 return;
             }
-            let same = PUBLIC_CFG_CACHE.read().as_ref() == Some(&cfg);
+            let same = PUBLIC_CFG_CACHE.read().as_ref() == Some(cfg);
             if !same {
-                *PUBLIC_CFG_CACHE.write() = Some(cfg);
+                *PUBLIC_CFG_CACHE.write() = Some(cfg.clone());
             }
         }
     });
@@ -201,29 +239,30 @@ pub fn Showcase() -> Element {
         }
     });
 
-    // 每次渲染只从 memo 取一次快照，避免多处重复 clone。
-    let live_cfg = live_cfg();
-    let cfg = if live_cfg.is_empty() {
-        PUBLIC_CFG_CACHE.read().clone().unwrap_or_default()
+    // 借读 memo 与设置缓存，不整表 clone：翻页/开关弹窗只重算视图，不重新分配数据。
+    let data = data.read();
+    let live_cfg = live_cfg.read();
+    let cache_cfg = PUBLIC_CFG_CACHE.read();
+    let cfg: Option<&std::collections::HashMap<String, String>> = if live_cfg.is_empty() {
+        cache_cfg.as_ref()
     } else {
-        live_cfg
+        Some(&*live_cfg)
     };
-    let works = works();
-    let columns = cfg.get("columns").cloned().unwrap_or_else(|| "4".into());
-    let grid_cols = match columns.as_str() {
+    let cfg_get = |key: &str| cfg.and_then(|m| m.get(key)).map(|s| s.as_str());
+    let grid_cols = match cfg_get("columns").unwrap_or("4") {
         "2" => "lg:grid-cols-2",
         "3" => "lg:grid-cols-3",
         _ => "lg:grid-cols-4",
     };
-    let show_videos = cfg.get("show_videos").map(|v| v != "0").unwrap_or(true);
-    let show_photos = cfg.get("show_photos").map(|v| v != "0").unwrap_or(true);
-    let minimal = cfg.get("minimal_cards").map(|v| v != "0").unwrap_or(true);
+    let show_videos = cfg_get("show_videos").map(|v| v != "0").unwrap_or(true);
+    let show_photos = cfg_get("show_photos").map(|v| v != "0").unwrap_or(true);
+    let minimal = cfg_get("minimal_cards").map(|v| v != "0").unwrap_or(true);
 
-    let display_name = cfg.get("display_name").cloned().unwrap_or_else(|| "YourName".into());
-    let title = cfg.get("title").cloned().unwrap_or_else(|| "摄影 / 摄像师 · 10年以上经验".into());
-    let phone = cfg.get("phone").cloned().unwrap_or_default();
-    let wechat = cfg.get("wechat").cloned().unwrap_or_default();
-    let email = cfg.get("email").cloned().unwrap_or_default();
+    let display_name = cfg_get("display_name").unwrap_or("YourName");
+    let title = cfg_get("title").unwrap_or("摄影 / 摄像师 · 10年以上经验");
+    let phone = cfg_get("phone").unwrap_or("");
+    let wechat = cfg_get("wechat").unwrap_or("");
+    let email = cfg_get("email").unwrap_or("");
     // 页脚只拼接非空项：留空的联系方式不再留下「邮箱：」这样的空标签。
     let mut contact_parts: Vec<String> = Vec::new();
     if !phone.trim().is_empty() {
@@ -236,14 +275,18 @@ pub fn Showcase() -> Element {
         contact_parts.push(format!("邮箱：{}", email.trim()));
     }
     let contact_line = contact_parts.join(" · ");
-    let avatar = cfg.get("avatar").cloned().unwrap_or_else(|| "assets/img/avatar.jpg".into());
+    let avatar = cfg_get("avatar").unwrap_or("assets/img/avatar.jpg");
 
     // 浏览器标签 favicon 跟随后台头像：模板里的 `/favicon` 负责首屏，
     // 客户端拿到设置后再带内容版本改写 <link rel="icon">，换头像立即生效。
     let icon_settings = settings_future;
     use_effect(move || {
-        let cfg = icon_settings()
-            .and_then(|r| r.as_ref().ok().cloned())
+        let state = icon_settings.read();
+        let live = state
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .cloned();
+        let cfg = live
             .or_else(|| PUBLIC_CFG_CACHE.read().clone())
             .unwrap_or_default();
         // 还没有任何设置时保留模板里的 `/favicon`，由服务端直接返回当前头像。
@@ -258,11 +301,9 @@ pub fn Showcase() -> Element {
         sync_favicon(&icon, &version);
     });
 
-    let videos: Vec<Work> = works.iter().filter(|w| w.media_type == "video").cloned().collect();
-    let photos: Vec<Work> = works.iter().filter(|w| w.media_type == "photo").cloned().collect();
-
     // 弹窗数据与图片切换下标必须在 rsx! 之外算好（RSX 条件分支内不能写 let）。
-    let modal = selected().map(|w| {
+    let selected_guard = selected.read();
+    let modal = selected_guard.as_ref().map(|w| {
         let gallery = w.gallery();
         let total = gallery.len();
         let idx = if total == 0 { 0 } else { photo_index() % total };
@@ -281,7 +322,7 @@ pub fn Showcase() -> Element {
                 div { class: "w-full max-w-7xl mx-auto px-gutter-md sm:px-gutter-lg min-h-16 py-gutter-sm sm:py-0 flex flex-wrap sm:flex-nowrap items-center justify-between gap-gutter-sm sm:gap-gutter-lg",
                     div { class: "flex items-center gap-gutter-sm sm:gap-gutter-md min-w-0",
                         div { class: "w-8 h-8 sm:w-9 sm:h-9 rounded-full overflow-hidden border border-light-outline-variant shrink-0 bg-light-surface-container",
-                            img { src: thumb(&avatar, 320), alt: "职业形象照", loading: "lazy", decoding: "async", class: "w-full h-full object-cover object-top scale-110 origin-top" }
+                            img { src: thumb(avatar, 320), alt: "职业形象照", loading: "lazy", decoding: "async", class: "w-full h-full object-cover object-top scale-110 origin-top" }
                         }
                         div { class: "flex items-baseline gap-gutter-sm min-w-0",
                             h1 { class: "font-headline text-title-md sm:text-headline-md text-light-on-surface truncate", "{display_name} · 作品集" }
@@ -297,38 +338,48 @@ pub fn Showcase() -> Element {
             }
 
             main { class: "w-full max-w-7xl mx-auto px-gutter-md sm:px-gutter-lg py-gutter-lg sm:py-gutter-xl flex-1 flex flex-col justify-center gap-section",
-                if show_videos && !videos.is_empty() {
+                if show_videos && !data.videos.is_empty() {
                     Section {
                         id: "section-videos", index: "01 / MOTION", heading: "视频作品",
                         grid_cols: grid_cols,
                         minimal: minimal,
                         tone: BadgeTone::Primary,
-                        works: videos.clone(),
-                        series: group_by_series(&videos, "其他视频"),
-                        on_open: move |w: Work| {
-                            photo_index.set(0);
-                            lightbox.set(true); // 视频单媒体，直接放大
-                            selected.set(Some(w));
+                        works: data.videos.clone(),
+                        series: data.video_series.clone(),
+                        on_open: {
+                            let videos = data.videos.clone();
+                            move |i: usize| {
+                                if let Some(w) = videos.get(i) {
+                                    photo_index.set(0);
+                                    lightbox.set(true); // 视频单媒体，直接放大
+                                    selected.set(Some(w.clone()));
+                                }
+                            }
                         },
                     }
                 }
-                if show_photos && !photos.is_empty() {
+                if show_photos && !data.photos.is_empty() {
                     Section {
                         id: "section-photos", index: "02 / STILLS", heading: "平面摄影",
                         grid_cols: grid_cols,
                         minimal: minimal,
                         tone: BadgeTone::Secondary,
-                        works: photos.clone(),
-                        series: group_by_series(&photos, "其他照片"),
-                        on_open: move |w: Work| {
-                            photo_index.set(0);
-                            // 多图先展示缩略图墙，单图直接放大。
-                            lightbox.set(w.gallery().len() <= 1);
-                            selected.set(Some(w));
+                        works: data.photos.clone(),
+                        series: data.photo_series.clone(),
+                        on_open: {
+                            let photos = data.photos.clone();
+                            move |i: usize| {
+                                if let Some(w) = photos.get(i) {
+                                    photo_index.set(0);
+                                    // 多图先展示缩略图墙，单图直接放大。
+                                    lightbox.set(w.gallery_count() <= 1);
+                                    selected.set(Some(w.clone()));
+                                }
+                            }
                         },
                     }
                 }
-                if works.is_empty() {
+                if data.total == 0 {
                     p { class: "text-center text-light-on-surface-variant py-section", "暂无作品，请先在后台添加。" }
                 }
             }
@@ -450,15 +501,18 @@ pub fn Showcase() -> Element {
     }
 }
 /// 按系列给作品分组：空系列统一归到 `fallback`（如「其他视频」「其他照片」）并排在最后。
-fn group_by_series(works: &[Work], fallback: &str) -> Vec<(String, Vec<Work>)> {
-    let mut groups: Vec<(String, Vec<Work>)> = Vec::new();
-    for w in works {
+/// 组内只存 `works` 的下标，避免把整组作品再克隆一份。
+fn group_by_series(works: &[Work], fallback: &str) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, w) in works.iter().enumerate() {
         let series = w.series.trim();
         let key = if series.is_empty() { fallback } else { series };
-        if let Some((_, items)) = groups.iter_mut().find(|(name, _)| name == key) {
-            items.push(w.clone());
+        if let Some(&g) = index.get(key) {
+            groups[g].1.push(i);
         } else {
-            groups.push((key.to_string(), vec![w.clone()]));
+            index.insert(key.to_string(), groups.len());
+            groups.push((key.to_string(), vec![i]));
         }
     }
     // 未分组固定排最后，其余系列保持作品排序中的首次出现顺序。
@@ -474,29 +528,44 @@ fn Section(
     grid_cols: &'static str,
     minimal: bool,
     tone: BadgeTone,
-    works: Vec<Work>,
-    series: Vec<(String, Vec<Work>)>,
-    on_open: EventHandler<Work>,
+    works: Shared<Vec<Work>>,
+    series: Shared<Vec<(String, Vec<usize>)>>,
+    on_open: EventHandler<usize>,
 ) -> Element {
     let mut offset = use_signal(|| 0usize);
     let mut slide_dir = use_signal(|| "next");
     let mut active_series = use_signal(|| "全部".to_string());
     let has_series = series.len() > 1;
-    let active_name = active_series();
-    let shown: Vec<Work> = if !has_series || active_name == "全部" {
-        works.clone()
+    let active_name = active_series.read();
+    let all_selected = !has_series || active_name.as_str() == "全部";
+    let group_indices: Option<&[usize]> = if all_selected {
+        None
     } else {
         series
             .iter()
-            .find(|(name, _)| name == &active_name)
-            .map(|(_, items)| items.clone())
-            .unwrap_or_else(|| works.clone())
+            .find(|(name, _)| name.as_str() == active_name.as_str())
+            .map(|(_, idx)| idx.as_slice())
     };
-    let total = shown.len();
+    let total = group_indices.map_or(works.len(), |idx| idx.len());
     let max_offset = total.saturating_sub(4);
     // 切换系列后旧偏移可能越界；这里统一夹紧，避免出现空白网格。
     let offset_now = offset().min(max_offset);
-    let visible: Vec<Work> = shown.iter().skip(offset_now).take(4).cloned().collect();
+    // 只借用可见的 4 个作品并提前算好元信息，不再克隆整组作品。
+    let visible_base: Vec<(usize, &Work)> = match group_indices {
+        Some(indices) => indices
+            .iter()
+            .skip(offset_now)
+            .take(4)
+            .filter_map(|&i| works.get(i).map(|w| (i, w)))
+            .collect(),
+        None => (offset_now..works.len().min(offset_now + 4))
+            .filter_map(|i| works.get(i).map(|w| (i, w)))
+            .collect(),
+    };
+    let visible: Vec<(usize, &Work, usize, String)> = visible_base
+        .into_iter()
+        .map(|(i, w)| (i, w, w.gallery_count(), if minimal { String::new() } else { w.meta_line() }))
+        .collect();
     let tab_class = |on: bool| {
         if on {
             "px-gutter-sm py-0.5 rounded-full bg-light-primary text-light-on-primary font-label text-label-sm transition-colors duration-state-change"
@@ -534,8 +603,8 @@ fn Section(
                         button {
                             r#type: "button",
                             role: "tab",
-                            "aria-selected": active_name == "全部",
-                            class: tab_class(active_name == "全部"),
+                            "aria-selected": all_selected,
+                            class: tab_class(all_selected),
                             onclick: move |_| { offset.set(0); active_series.set("全部".into()); },
                             "全部"
                             span { class: "ml-1 tabular-nums opacity-60", "{works.len()}" }
@@ -544,8 +613,8 @@ fn Section(
                             button {
                                 r#type: "button",
                                 role: "tab",
-                                "aria-selected": active_name == *name,
-                                class: tab_class(active_name == *name),
+                                "aria-selected": active_name.as_str() == name.as_str(),
+                                class: tab_class(active_name.as_str() == name.as_str()),
                                 onclick: {
                                     let name = name.clone();
                                     move |_| { offset.set(0); active_series.set(name.clone()); }
@@ -559,11 +628,11 @@ fn Section(
             }
             div { class: "relative px-6 sm:px-10",
                 div { class: "grid grid-cols-2 {grid_cols} gap-gutter-sm sm:gap-gutter-lg items-stretch", "data-carousel-grid": id,
-                    for w in visible {
+                    for (idx, w, gallery_count, meta) in visible {
                     article {
                         key: "{w.id}",
                         class: "media-card group cursor-pointer flex flex-col gap-gutter-sm sm:gap-gutter-md",
-                        onclick: move |_| on_open.call(w.clone()),
+                        onclick: move |_| on_open.call(idx),
                         if w.media_type == "video" {
                             div { class: "relative aspect-video rounded-md bg-light-surface-container overflow-hidden shadow-sm group-hover:shadow-md transition-shadow duration-surface-enter",
                                 // 卡片只显示封面，不加载也不播放视频；点击后才在预览弹窗里播放。
@@ -601,9 +670,9 @@ fn Section(
                                     loading: "lazy", decoding: "async",
                                     class: "mh-card-img w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter",
                                 }
-                                if w.gallery().len() > 1 {
+                                if gallery_count > 1 {
                                     span { class: "absolute bottom-gutter-xs right-gutter-xs px-gutter-xs py-0.5 rounded bg-light-on-background/65 backdrop-blur-sm text-light-surface-container-lowest font-label text-label-sm tabular-nums",
-                                        "{w.gallery().len()} 张"
+                                        "{gallery_count} 张"
                                     }
                                 }
                                 if !w.series.trim().is_empty() {
@@ -614,8 +683,8 @@ fn Section(
                             }
                         }
                         h3 { class: "font-title text-label-lg sm:text-title-md text-light-on-surface group-hover:text-light-primary transition-colors duration-state-change", "{w.title}" }
-                        if !minimal && !w.meta_line().is_empty() {
-                            p { class: "font-body text-label-sm sm:text-body-md text-light-on-surface-variant", "{w.meta_line()}" }
+                        if !meta.is_empty() {
+                            p { class: "font-body text-label-sm sm:text-body-md text-light-on-surface-variant", "{meta}" }
                         }
                     }
                 }

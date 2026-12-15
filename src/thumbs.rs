@@ -98,7 +98,7 @@ async fn thumb(
         return (StatusCode::SERVICE_UNAVAILABLE, "缩略图服务未初始化").into_response();
     };
     let rel = raw_path.trim_start_matches('/');
-    let Some((source, ext)) = resolve_source(&state, rel) else {
+    let Some((source, ext)) = resolve_source(state, rel) else {
         return (StatusCode::NOT_FOUND, "图片不存在").into_response();
     };
     if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
@@ -160,7 +160,6 @@ fn resolve_source(state: &ThumbState, rel: &str) -> Option<(PathBuf, String)> {
     }
     if let Some(rest) = rel.strip_prefix("assets/img/") {
         let candidates = [
-            state.public_dir.join("assets/img").join(rest),
             state.public_dir.join("assets").join("img").join(rest),
             PathBuf::from("assets/img").join(rest),
         ];
@@ -233,12 +232,20 @@ fn generate_thumb(source: &FsPath, dest: &FsPath, width: u32) -> Result<(), Stri
 }
 
 /// JPEG 不支持透明通道；PNG 透明区域统一铺白，而不是变黑。
+/// JPEG 解码后本来就是 RGB8，直接复用即可，省掉一次整图 RGBA 转换。
 fn flatten_white(img: &DynamicImage) -> image::RgbImage {
+    if let DynamicImage::ImageRgb8(rgb) = img {
+        return rgb.clone();
+    }
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut rgb = image::RgbImage::new(w, h);
     for (x, y, px) in rgba.enumerate_pixels() {
         let a = px[3] as u32;
+        if a == 255 {
+            rgb.put_pixel(x, y, image::Rgb([px[0], px[1], px[2]]));
+            continue;
+        }
         let blend = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
         rgb.put_pixel(x, y, image::Rgb([blend(px[0]), blend(px[1]), blend(px[2])]));
     }
@@ -265,19 +272,16 @@ async fn serve_original(path: &FsPath, ext: &str, headers: &HeaderMap) -> Respon
                 return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag.as_str())]).into_response();
             }
         }
-        match tokio::fs::read(path).await {
-            Ok(bytes) => {
-                return (
-                    [
-                        (header::CONTENT_TYPE, content_type),
-                        (header::CACHE_CONTROL, "public, max-age=604800"),
-                        (header::ETAG, etag.as_str()),
-                    ],
-                    Body::from(bytes),
-                )
-                    .into_response();
-            }
-            Err(_) => {}
+        if let Ok(bytes) = tokio::fs::read(path).await {
+            return (
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, "public, max-age=604800"),
+                    (header::ETAG, etag.as_str()),
+                ],
+                Body::from(bytes),
+            )
+                .into_response();
         }
     }
     (StatusCode::NOT_FOUND, "图片不存在").into_response()
