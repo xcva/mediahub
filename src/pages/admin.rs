@@ -87,6 +87,14 @@ pub fn AdminPage() -> Element {
     let mut pending_panel = use_signal(|| None::<Panel>);
     let mut works = use_server_future(|| list_works(false))?;
     let mut settings = use_server_future(|| get_settings())?;
+    // 设置表单不能在读取完成前用空值初始化：否则用户只改一项就保存，
+    // 会把还没加载出来的邮箱/电话/头像写成空字符串。
+    let mut settings_loaded = use_signal(|| false);
+    use_effect(move || {
+        if matches!(settings(), Some(Ok(_))) {
+            settings_loaded.set(true);
+        }
+    });
 
     use_effect(move || {
         spawn(async move {
@@ -122,6 +130,7 @@ pub fn AdminPage() -> Element {
     let cfg: HashMap<String, String> = settings()
         .and_then(|r| r.as_ref().ok().cloned())
         .unwrap_or_default();
+    let settings_error = settings().and_then(|r| r.err().map(|e| e.to_string()));
     let active_filter = filter();
     let query = search().trim().to_lowercase();
     let filtered: Vec<&Work> = all
@@ -147,11 +156,19 @@ pub fn AdminPage() -> Element {
     // 后台保存头像后 settings 会重新拉取；这里读取信号本身，图标即时同步。
     let icon_settings = settings;
     use_effect(move || {
-        let icon = icon_settings()
+        let cfg = icon_settings()
             .and_then(|r| r.as_ref().ok().cloned())
-            .and_then(|cfg| cfg.get("avatar").cloned())
+            .unwrap_or_default();
+        // 设置还没加载时保留模板里的 `/favicon`，不要先跳一次默认头像。
+        if cfg.is_empty() {
+            return;
+        }
+        let icon = cfg
+            .get("avatar")
+            .cloned()
             .unwrap_or_else(|| "assets/img/avatar.jpg".to_string());
-        crate::pages::showcase::sync_favicon(&icon);
+        let version = cfg.get("avatar_version").cloned().unwrap_or_default();
+        crate::pages::showcase::sync_favicon(&icon, &version);
     });
     let owner = cfg.get("display_name").cloned().unwrap_or_else(|| "YourName".into());
     let page_title = format!("{} 的作品集", owner);
@@ -285,25 +302,46 @@ pub fn AdminPage() -> Element {
                             }
                         },
                         Panel::Profile => rsx! {
-                            ProfilePanel {
-                                cfg: cfg.clone(), upload_cfg,
-                                on_changed: move |_| settings.restart(),
-                                on_dirty: move |v| panel_dirty.set(v),
+                            if settings_loaded() {
+                                ProfilePanel {
+                                    cfg: cfg.clone(), upload_cfg,
+                                    on_changed: move |_| settings.restart(),
+                                    on_dirty: move |v| panel_dirty.set(v),
+                                }
+                            } else {
+                                SettingsGate {
+                                    error: settings_error.clone(),
+                                    on_retry: move |_| settings.restart(),
+                                }
                             }
                         },
                         Panel::Display => rsx! {
-                            DisplayPanel {
-                                cfg: cfg.clone(),
-                                samples: all.iter().take(12).cloned().collect(),
-                                on_changed: move |_| settings.restart(),
-                                on_dirty: move |v| panel_dirty.set(v),
+                            if settings_loaded() {
+                                DisplayPanel {
+                                    cfg: cfg.clone(),
+                                    samples: all.iter().take(12).cloned().collect(),
+                                    on_changed: move |_| settings.restart(),
+                                    on_dirty: move |v| panel_dirty.set(v),
+                                }
+                            } else {
+                                SettingsGate {
+                                    error: settings_error.clone(),
+                                    on_retry: move |_| settings.restart(),
+                                }
                             }
                         },
                         Panel::Storage => rsx! {
-                            StoragePanel {
-                                key: "{storage_key}", cfg: cfg.clone(),
-                                on_changed: move |_| settings.restart(),
-                                on_dirty: move |v| panel_dirty.set(v),
+                            if settings_loaded() {
+                                StoragePanel {
+                                    key: "{storage_key}", cfg: cfg.clone(),
+                                    on_changed: move |_| settings.restart(),
+                                    on_dirty: move |v| panel_dirty.set(v),
+                                }
+                            } else {
+                                SettingsGate {
+                                    error: settings_error.clone(),
+                                    on_retry: move |_| settings.restart(),
+                                }
                             }
                         },
                     }
@@ -448,6 +486,25 @@ fn SaveBar(
                 disabled: saving || !dirty,
                 onclick: move |_| on_save.call(()),
                 if saving { "保存中…" } else { "{label}" }
+            }
+        }
+    }
+}
+
+/// 设置读取完成前的占位：避免表单先用空值初始化，保存时覆盖掉邮箱等字段。
+#[component]
+fn SettingsGate(error: Option<String>, on_retry: EventHandler<()>) -> Element {
+    rsx! {
+        div { class: "rounded-lg border border-light-outline-variant bg-light-surface-container-lowest p-gutter-lg flex flex-col items-start gap-gutter-sm",
+            if let Some(e) = error {
+                p { class: "font-body text-body-md text-light-error", "读取设置失败：{e}" }
+                button {
+                    class: "px-gutter-md py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:bg-light-primary-container",
+                    onclick: move |_| on_retry.call(()),
+                    "重试"
+                }
+            } else {
+                p { class: "font-body text-body-md text-light-on-surface-variant", "正在读取设置…" }
             }
         }
     }

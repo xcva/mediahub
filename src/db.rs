@@ -397,6 +397,23 @@ impl Database {
         Ok(())
     }
 
+    /// 一次保存多个设置项。使用事务，避免公开页在后台保存过程中读到
+    /// 「一半新、一半旧」的设置（例如邮箱短暂缺失）。
+    pub fn set_settings(&self, values: &std::collections::HashMap<String, String>) -> SqlResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO settings(key,value) VALUES(?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            )?;
+            for (key, value) in values {
+                stmt.execute(params![key, value])?;
+            }
+        }
+        tx.commit()
+    }
+
     pub fn all_settings(&self) -> SqlResult<std::collections::HashMap<String, String>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT key,value FROM settings")?;
@@ -556,6 +573,24 @@ mod tests {
         assert!(db.move_work(p1, false).unwrap());
         assert_eq!(ids_by_type(&db, "photo"), vec![p2, p1]);
         assert_eq!(ids_by_type(&db, "video"), vec![v2, v1]);
+    }
+
+    #[test]
+    fn set_settings_updates_all_fields_together() {
+        let db = Database::open(std::path::Path::new(":memory:")).unwrap();
+        let mut values = std::collections::HashMap::new();
+        values.insert("email".to_string(), "a@example.com".to_string());
+        values.insert("avatar".to_string(), "assets/img/avatar.jpg".to_string());
+        db.set_settings(&values).unwrap();
+        assert_eq!(db.get_setting("email").unwrap().as_deref(), Some("a@example.com"));
+        assert_eq!(
+            db.get_setting("avatar").unwrap().as_deref(),
+            Some("assets/img/avatar.jpg")
+        );
+
+        values.insert("email".to_string(), "b@example.com".to_string());
+        db.set_settings(&values).unwrap();
+        assert_eq!(db.get_setting("email").unwrap().as_deref(), Some("b@example.com"));
     }
 
     #[test]

@@ -13,6 +13,8 @@ mod config;
 #[cfg(feature = "server")]
 mod db;
 #[cfg(feature = "server")]
+mod favicon;
+#[cfg(feature = "server")]
 mod storage;
 #[cfg(feature = "server")]
 mod thumbs;
@@ -117,6 +119,7 @@ async fn main() {
         .serve_dioxus_application(serve_cfg, App)
         .merge(upload_server::router())
         .merge(thumbs::router())
+        .merge(favicon::router())
         .nest_service("/uploads", uploads)
         .layer(axum::middleware::from_fn(cache_headers))
         // 只压缩文本/JS/WASM；图片、视频本身已压缩，跳过避免白耗 CPU。

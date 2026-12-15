@@ -10,6 +10,7 @@
 - ✅ 后台可上传本地头像与照片分组，文件写入数据卷持久化
 - ✅ 图片与视频均可按「系列/合集」分组，首页按系列切换；视频、照片各自独立排序
 - ✅ 首页视频卡片默认只显示封面，点击后才在预览弹窗播放
+- ✅ 浏览器标签图标跟随后台头像；回到首页标签时自动刷新联系方式，无需整页重载
 - ✅ 服务端按需缩略图：卡片/照片墙/后台列表只下载合适尺寸的 JPEG
 - ✅ gzip / brotli 压缩文本与 WASM，统一安全响应头（CSP / nosniff / COOP 等）
 - ✅ 后台可扫描并清理超过 24 小时、未被任何作品引用的上传文件
@@ -255,7 +256,7 @@ dx build --platform web --no-default-features --features web
 python3 scripts/prepare-assets.py target/dx/mediahub/debug/web/public runtime/public
 # 本地直跑没有容器 entrypoint，需把模板里的 __BASE_PATH__ / __BASE__ 填成空（根路径）：
 sed -i 's|content="__BASE_PATH__"|content=""|' runtime/public/index.html
-sed -i 's|__BASE__||g' runtime/public/assets/fonts.css
+sed -i 's|__BASE__||g' runtime/public/index.html runtime/public/assets/fonts.css
 
 # 启动服务
 DIOXUS_PUBLIC_PATH=$PWD/runtime/public \
@@ -275,7 +276,7 @@ BASE_PATH=/portfolio sh -c '
   sed -i "s|content=\"__BASE_PATH__\"|content=\"$BASE_PATH\"|" runtime/public/index.html
   sed -i "s|/assets/|$BASE_PATH/assets/|g" runtime/public/index.html
   find runtime/public -name "*.js" -exec sed -i "s|/assets/|$BASE_PATH/assets/|g" {} +
-  sed -i "s|__BASE__|$BASE_PATH|g" runtime/public/assets/fonts.css
+  sed -i "s|__BASE__|$BASE_PATH|g" runtime/public/index.html runtime/public/assets/fonts.css
 '
 DIOXUS_PUBLIC_PATH=$PWD/runtime/public BASE_PATH=/portfolio DB_PATH=$PWD/data/mediahub.db cargo run --features server
 ```

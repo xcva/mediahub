@@ -25,6 +25,40 @@ fn auth() -> ServerFnResult<AuthState> {
     AUTH_STATE.get().cloned().ok_or_else(|| ServerFnError::new("服务未初始化"))
 }
 
+/// 供 axum 原生路由（动态 favicon）读取共享状态。
+#[cfg(feature = "server")]
+pub(crate) fn shared_state() -> Option<AuthState> {
+    AUTH_STATE.get().cloned()
+}
+
+/// 头像内容版本：本地文件取大小 + mtime，远程 URL 取 URL 哈希。
+/// 前端把它拼到 favicon 地址上，换头像后浏览器会重新请求图标。
+#[cfg(feature = "server")]
+fn avatar_version(avatar: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let avatar = avatar.trim();
+    if avatar.starts_with("http://") || avatar.starts_with("https://") {
+        let mut hasher = Sha256::new();
+        hasher.update(avatar.as_bytes());
+        return format!("{:x}", hasher.finalize())[..16].to_string();
+    }
+    crate::thumbs::version_for(avatar).unwrap_or_default()
+}
+
+/// 给设置表补一个只读的 `avatar_version`，不写入数据库。
+#[cfg(feature = "server")]
+fn with_avatar_version(
+    mut settings: std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let avatar = settings
+        .get("avatar")
+        .cloned()
+        .unwrap_or_else(|| "assets/img/avatar.jpg".to_string());
+    let version = avatar_version(&avatar);
+    settings.insert("avatar_version".into(), version);
+    settings
+}
+
 /// 读取请求头里的会话 Cookie
 #[cfg(feature = "server")]
 fn session_from_headers(headers: &http::HeaderMap) -> Option<String> {
@@ -253,21 +287,21 @@ pub async fn bulk_delete_works(ids: Vec<i64>) -> ServerFnResult<usize> {
 #[server(prefix = "/api")]
 pub async fn get_settings() -> ServerFnResult<std::collections::HashMap<String, String>> {
     let state = require_auth()?;
-    state
+    let settings = state
         .db
         .all_settings()
-        .map_err(|e| ServerFnError::new(format!("读取设置失败: {e}")))
+        .map_err(|e| ServerFnError::new(format!("读取设置失败: {e}")))?;
+    Ok(with_avatar_version(settings))
 }
 
 #[server(prefix = "/api")]
 pub async fn save_settings(settings: std::collections::HashMap<String, String>) -> ServerFnResult<bool> {
     let state = require_auth()?;
-    for (k, v) in settings {
-        state
-            .db
-            .set_setting(&k, &v)
-            .map_err(|e| ServerFnError::new(format!("保存设置失败: {e}")))?;
-    }
+    // 一次性事务写入：公开页不会读到保存到一半的联系方式/头像。
+    state
+        .db
+        .set_settings(&settings)
+        .map_err(|e| ServerFnError::new(format!("保存设置失败: {e}")))?;
     Ok(true)
 }
 
@@ -476,5 +510,9 @@ pub async fn public_settings() -> ServerFnResult<std::collections::HashMap<Strin
         .map_err(|e| ServerFnError::new(format!("读取设置失败: {e}")))?;
     let keys = ["display_name", "title", "phone", "wechat", "email", "avatar",
                 "columns", "show_videos", "show_photos", "minimal_cards"];
-    Ok(all.into_iter().filter(|(k, _)| keys.contains(&k.as_str())).collect())
+    let public: std::collections::HashMap<_, _> = all
+        .into_iter()
+        .filter(|(k, _)| keys.contains(&k.as_str()))
+        .collect();
+    Ok(with_avatar_version(public))
 }

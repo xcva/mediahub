@@ -52,8 +52,9 @@ for root, _dirs, names in os.walk(out_dir):
 # meta 的 content 用占位符，entrypoint 启动时替换为实际 BASE_PATH。
 css_link = '<link rel="stylesheet" href="/assets/app.css">'
 fonts_link = '<link rel="stylesheet" href="/assets/fonts.css">'
-# 默认 favicon 用仓库自带头像；后台换头像后由前端在运行时改写此 link。
-favicon_link = '<link rel="icon" id="mh-favicon" href="/assets/img/avatar.jpg">'
+# favicon 走动态路由：首屏就返回后台当前头像，后台换头像后前端再带版本号改写。
+# __BASE__ 与 fonts.css 一样由 entrypoint 按 BASE_PATH 替换。
+favicon_link = '<link rel="icon" id="mh-favicon" href="__BASE__/favicon">'
 base_meta = '<meta name="DIOXUS_ASSET_ROOT" content="__BASE_PATH__">'
 inject = f'{base_meta}\n        {favicon_link}\n        {css_link}\n        {fonts_link}'
 if 'DIOXUS_ASSET_ROOT' not in html:

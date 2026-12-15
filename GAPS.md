@@ -157,6 +157,14 @@
       ⑥ 预览错位修复：`Work::gallery()` 统一把封面排到第一并去重，保证卡片封面与弹窗首图一致；轮播卡片补 `key`，避免「查看更多」改变 offset 后 Dioxus 复用旧节点导致点击内容与预览不符；弹窗每次打开重置 `photo_index`，多图先缩略图墙再放大；`meta_line()` 跳过「—」占位，修复卡片出现「— · 年份」。Chromium 验证：轮播到末尾点击测试视频只加载对应优化视频；多图「美术馆光影」缩略图墙第 2 张放大为 `photo_arch_2.jpg`；关闭后再开「商业棚拍静物」不会残留上一组图片。
       ⑦ 验证与部署：server/wasm `cargo check`、4 个单测、`dx build --release` + `prepare-assets.py` + `cargo build --release` 均通过；使用真实 ffmpeg/ffprobe 6.0 静态二进制验证 MP4/WebM；release 服务器在根路径与 `/portfolio` 子路径下用 curl + Chromium 验证缩略图、压缩、安全头、视频弹窗和照片系列/排序。Docker runtime 增加 `apk add --no-cache ca-certificates ffmpeg`；本机无系统 ffmpeg，未在容器内重复验证镜像构建。
 
+  26. 首页邮箱偶发不显示 / 标签栏头像更新不及时（用户反馈）：
+      ① 设置保存改为单事务：`Database::set_settings()` 一次写入所有表单字段，公开页不会在后台保存过程中读到只更新了一半的联系方式。
+      ② 公开页设置增加会话缓存：`PUBLIC_CFG_CACHE` 记住最后一次成功结果；重新拉取或页面切换时先继续渲染旧值，邮箱/电话不再因请求间隙消失。回到标签页（`focus` / `visibilitychange`）时自动重新拉取设置，后台改邮箱、电话、头像后无需整页刷新。
+      ③ favicon 改为动态路由 `/favicon`（兼容 `/favicon.ico`）：读取后台当前头像并 307 到 320px 缩略图（GIF/AVIF/SVG 回退原图，远程 URL 直接跳转），模板首屏即使用它，不再先显示默认头像。设置接口附带 `avatar_version`（本地文件大小 + mtime，远程 URL 哈希），前端换头像后把版本拼到 `/favicon?v=...`，浏览器会重新请求图标。
+      ④ 模板与子路径：`prepare-assets.py` 输出 `__BASE__/favicon`，`entrypoint.sh` 同时替换 `index.html` 与 `fonts.css` 的 `__BASE__`，根路径和 `/portfolio` 都能正确加载。
+      ⑤ 后台表单初始化保护：基础信息、展示设置、存储设置只在 `get_settings` 成功返回后渲染；读取期间显示占位/重试，避免表单先用空值初始化，用户只改一项保存时把邮箱、电话、头像覆盖成空字符串。
+      ⑥ 验证：Chromium/CDP 在首页打开时直接改测试库邮箱，派发 `focus` 后页脚从 `hewoody@foxmail.com` 更新为 `check-me@example.com` 并成功恢复；改头像后 favicon `href` 变为 `/favicon?v=7945...`，`/favicon` 307 到 `/thumbs/320/assets/img/avatar.jpg`（6,935 B JPEG）。`/portfolio` 子路径下 favicon 跳转到 `/portfolio/thumbs/320/...`，页面无 console 错误；后台登录、读取 6 个基础字段、改头像/邮箱、保存并预览作品集流程通过。新增 `set_settings` 事务单测后 5 个单测通过，`cargo check` server/wasm、release wasm + server 构建均通过。
+
 ---
 
 ## E. 验证已通过的部分（对照基准）

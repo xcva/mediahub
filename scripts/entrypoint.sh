@@ -31,8 +31,8 @@ if [ -n "$BASE" ]; then
     find "$PUB" -name '*.js' -type f -exec sed -i "s|/assets/|$BASE/assets/|g" {} +
 fi
 
-# 3) fonts.css：把 __BASE__ 占位符替换为实际前缀
-sed -i "s|__BASE__|$BASE|g" "$PUB/assets/fonts.css"
+# 3) index.html 的 favicon 与 fonts.css：把 __BASE__ 占位符替换为实际前缀
+sed -i "s|__BASE__|$BASE|g" "$PUB/index.html" "$PUB/assets/fonts.css"
 
 echo "[entrypoint] 静态资源就绪，启动服务..."
 exec /app/mediahub

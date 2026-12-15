@@ -64,6 +64,29 @@ pub fn router() -> Router {
     Router::new().route("/thumbs/{width}/{*path}", get(thumb))
 }
 
+/// 解析本地媒体路径（uploads/... 或 assets/img/...），供动态 favicon 使用。
+pub(crate) fn source_for(rel: &str) -> Option<(PathBuf, String)> {
+    let state = STATE.get()?;
+    resolve_source(state, rel.trim_start_matches('/'))
+}
+
+/// 源文件内容版本：路径 + 大小 + mtime。文件被原地替换时版本也会变化。
+pub(crate) fn version_for(rel: &str) -> Option<String> {
+    let (source, _) = source_for(rel)?;
+    let meta = std::fs::metadata(&source).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(rel.trim_start_matches('/').as_bytes());
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(modified.to_le_bytes());
+    Some(format!("{:x}", hasher.finalize())[..16].to_string())
+}
+
 async fn thumb(
     Path((width, raw_path)): Path<(u32, String)>,
     headers: HeaderMap,

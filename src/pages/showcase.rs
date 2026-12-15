@@ -34,14 +34,24 @@ pub(crate) fn runtime_base_path() -> String {
     .clone()
 }
 
+/// 公开设置的会话级缓存：页面切换/重新拉取时先用上一次成功的值，
+/// 避免联系方式（尤其邮箱）和头像在请求间隙短暂消失。
+static PUBLIC_CFG_CACHE: GlobalSignal<Option<std::collections::HashMap<String, String>>> =
+    GlobalSignal::new(|| None);
+
 /// 把浏览器标签图标同步为当前头像。SSR 下 eval 是空操作，客户端即时生效。
-pub(crate) fn sync_favicon(avatar: &str) {
-    let url = asset(avatar);
+/// `version` 来自服务端的头像内容版本，拼进查询串后浏览器会重新请求图标；
+/// 首屏由模板里的 `/favicon` 直接返回当前头像，不依赖这段脚本。
+pub(crate) fn sync_favicon(avatar: &str, version: &str) {
+    let base = asset("favicon");
+    let version = if version.trim().is_empty() { avatar } else { version };
     let js = format!(
-        "(()=>{{let u={:?};let l=document.getElementById('mh-favicon');\
-         if(l){{l.href=u;}}else{{l=document.createElement('link');l.id='mh-favicon';\
-         l.rel='icon';l.href=u;document.head.appendChild(l);}}}})()",
-        url
+        "(()=>{{let u={:?}+'?v='+encodeURIComponent({:?});\
+         let l=document.getElementById('mh-favicon');\
+         if(l){{if(l.getAttribute('href')===u)return;l.setAttribute('href',u);}}\
+         else{{l=document.createElement('link');l.id='mh-favicon';\
+         l.rel='icon';l.setAttribute('href',u);document.head.appendChild(l);}}}})()",
+        base, version
     );
     let _ = dioxus::document::eval(&js);
 }
@@ -132,14 +142,72 @@ pub fn Showcase() -> Element {
             .and_then(|r| r.as_ref().ok().cloned())
             .unwrap_or_default()
     });
-    let cfg = use_memo(move || {
+    let live_cfg = use_memo(move || {
         settings_future()
             .and_then(|r| r.as_ref().ok().cloned())
             .unwrap_or_default()
     });
 
+    // 记住最后一次成功读取的设置。重新拉取或页面切换时 live_cfg 会短暂为空，
+    // 此时继续用缓存渲染，邮箱/电话不会突然消失。
+    use_effect(move || {
+        if let Some(Ok(cfg)) = settings_future() {
+            if cfg.is_empty() {
+                return;
+            }
+            let same = PUBLIC_CFG_CACHE.read().as_ref() == Some(&cfg);
+            if !same {
+                *PUBLIC_CFG_CACHE.write() = Some(cfg);
+            }
+        }
+    });
+
+    // 回到这个标签页时重新拉取设置：后台改了邮箱/头像后，无需整页刷新。
+    // 用 document::eval 监听 focus/visibilitychange，再触发 server future 重跑。
+    #[allow(unused_mut, unused_variables)]
+    let mut refresh_settings = settings_future;
+    use_future(move || async move {
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        {
+            let mut eval = dioxus::document::eval(
+                r#"(async () => {
+                    let last = 0;
+                    window.__mhRefreshSettings = () => {
+                        const now = Date.now();
+                        if (now - last < 1200) return;
+                        last = now;
+                        try { dioxus.send('refresh'); } catch (_) {}
+                    };
+                    if (!window.__mhSettingsListeners) {
+                        window.__mhSettingsListeners = true;
+                        window.addEventListener('focus', () => {
+                            if (window.__mhRefreshSettings) window.__mhRefreshSettings();
+                        });
+                        document.addEventListener('visibilitychange', () => {
+                            if (document.visibilityState === 'visible' && window.__mhRefreshSettings) {
+                                window.__mhRefreshSettings();
+                            }
+                        });
+                    }
+                    dioxus.send('ready');
+                    while (true) { await dioxus.recv(); }
+                })()"#,
+            );
+            if eval.recv::<String>().await.is_ok() {
+                while eval.recv::<String>().await.is_ok() {
+                    refresh_settings.restart();
+                }
+            }
+        }
+    });
+
     // 每次渲染只从 memo 取一次快照，避免多处重复 clone。
-    let cfg = cfg();
+    let live_cfg = live_cfg();
+    let cfg = if live_cfg.is_empty() {
+        PUBLIC_CFG_CACHE.read().clone().unwrap_or_default()
+    } else {
+        live_cfg
+    };
     let works = works();
     let columns = cfg.get("columns").cloned().unwrap_or_else(|| "4".into());
     let grid_cols = match columns.as_str() {
@@ -170,16 +238,24 @@ pub fn Showcase() -> Element {
     let contact_line = contact_parts.join(" · ");
     let avatar = cfg.get("avatar").cloned().unwrap_or_else(|| "assets/img/avatar.jpg".into());
 
-    // 浏览器标签 favicon 跟随后台头像：SSR 使用模板里的默认头像，
-    // 客户端拿到设置后即时改写 <link rel="icon">，无需刷新。
-    // 直接读取 server future 信号，设置重新拉取后标签图标才会跟着变。
+    // 浏览器标签 favicon 跟随后台头像：模板里的 `/favicon` 负责首屏，
+    // 客户端拿到设置后再带内容版本改写 <link rel="icon">，换头像立即生效。
     let icon_settings = settings_future;
     use_effect(move || {
-        let icon = icon_settings()
+        let cfg = icon_settings()
             .and_then(|r| r.as_ref().ok().cloned())
-            .and_then(|cfg| cfg.get("avatar").cloned())
+            .or_else(|| PUBLIC_CFG_CACHE.read().clone())
+            .unwrap_or_default();
+        // 还没有任何设置时保留模板里的 `/favicon`，由服务端直接返回当前头像。
+        if cfg.is_empty() {
+            return;
+        }
+        let icon = cfg
+            .get("avatar")
+            .cloned()
             .unwrap_or_else(|| "assets/img/avatar.jpg".to_string());
-        sync_favicon(&icon);
+        let version = cfg.get("avatar_version").cloned().unwrap_or_default();
+        sync_favicon(&icon, &version);
     });
 
     let videos: Vec<Work> = works.iter().filter(|w| w.media_type == "video").cloned().collect();
