@@ -13,7 +13,13 @@ mod config;
 #[cfg(feature = "server")]
 mod db;
 #[cfg(feature = "server")]
+mod storage;
+#[cfg(feature = "server")]
+mod thumbs;
+#[cfg(feature = "server")]
 mod upload_server;
+#[cfg(feature = "server")]
+mod video;
 
 use dioxus::prelude::*;
 use pages::Route;
@@ -99,6 +105,9 @@ async fn main() {
         .expect("创建上传目录失败");
     // 单进程部署：启动时清理上次异常退出留下的分片，避免占满磁盘。
     upload_server::cleanup_stale_chunks(&cfg).await;
+    thumbs::init(&cfg);
+    // 后台视频优化队列：没有 ffmpeg 时静默跳过，后台面板会明确提示。
+    video::spawn_worker(db.clone(), cfg.clone());
     // 上传文件使用带时间戳的唯一文件名，内容不会原地变化，可以放心长缓存。
     // 配合 ServeDir 的 Range 支持，视频二次播放/拖动进度条不再重复下载整段。
     let uploads = tower_http::services::ServeDir::new(cfg.upload_dir.clone());
@@ -107,8 +116,16 @@ async fn main() {
     let app_router = axum::Router::new()
         .serve_dioxus_application(serve_cfg, App)
         .merge(upload_server::router())
+        .merge(thumbs::router())
         .nest_service("/uploads", uploads)
         .layer(axum::middleware::from_fn(cache_headers))
+        // 只压缩文本/JS/WASM；图片、视频本身已压缩，跳过避免白耗 CPU。
+        .layer(
+            tower_http::compression::CompressionLayer::new()
+                .quality(tower_http::compression::CompressionLevel::Fastest)
+                .compress_when(compression_predicate()),
+        )
+        .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::extract::DefaultBodyLimit::max(300 * 1024 * 1024));
 
     // 子路径：把整个应用（含 API / 静态资源 / SSR）nest 到 BASE_PATH 下，
@@ -157,6 +174,10 @@ async fn cache_headers(
         .unwrap_or(false);
     let value = if path.contains("/api/") || path.ends_with("/api") {
         Some("no-store")
+    } else if path.contains("/thumbs/") {
+        // 缩略图 URL 不带内容版本，交给 thumbs 路由的 ETag + 7 天缓存，
+        // 不能套用 /uploads 的一年 immutable，否则换图后长期不刷新。
+        Some("public, max-age=604800")
     } else if path.contains("/uploads/") {
         // 上传文件名带时间戳，内容不会原地变化；Range 请求也走同一缓存策略。
         Some("public, max-age=31536000, immutable")
@@ -186,6 +207,70 @@ async fn cache_headers(
             axum::http::HeaderValue::from_static(value),
         );
     }
+    res
+}
+
+/// 压缩白名单：文本、JS、WASM、JSON、SVG；图片/视频/音频/压缩包直接跳过。
+#[cfg(feature = "server")]
+fn compression_predicate() -> impl tower_http::compression::predicate::Predicate {
+    use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
+    SizeAbove::new(512)
+        .and(NotForContentType::GRPC)
+        .and(NotForContentType::IMAGES)
+        .and(NotForContentType::SSE)
+        .and(NotForContentType::const_new("video/"))
+        .and(NotForContentType::const_new("audio/"))
+        .and(NotForContentType::const_new("application/zip"))
+        .and(NotForContentType::const_new("application/gzip"))
+        .and(NotForContentType::const_new("application/octet-stream"))
+}
+
+/// 统一安全响应头。CSP 允许 Dioxus hydration 的内联脚本与 WASM 编译，
+/// 但限制资源来源；iframe 只允许同源嵌入（相册预览/管理页均不跨域）。
+#[cfg(feature = "server")]
+async fn security_headers(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::header;
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("SAMEORIGIN"),
+    );
+    h.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        axum::http::HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    h.insert(
+        header::HeaderName::from_static("cross-origin-opener-policy"),
+        axum::http::HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static(
+            "default-src 'self'; \
+             script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; \
+             style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data: blob: https:; \
+             media-src 'self' blob: https:; \
+             font-src 'self'; \
+             connect-src 'self'; \
+             object-src 'none'; \
+             base-uri 'self'; \
+             form-action 'self'; \
+             frame-ancestors 'self'",
+        ),
+    );
     res
 }
 

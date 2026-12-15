@@ -148,6 +148,15 @@
       ⑦ 验证：release 产物 + Chromium 确认首页视频区 0 个 `<video>`、首屏 0 个 mp4 请求；点击卡片后弹窗只加载并播放这一路视频；「全屏」「‹ 全部」不再出现，关闭按钮与照片左右切换正常；系列 tabs 切换后数量/卡片正确；`curl -I` 确认 app.css `no-cache`、HTML `no-store`、`/uploads` immutable、Range 返回 206。
   24. 大图自动压缩（用户上传 12 MB+ 图片报错后问「自动压缩？」）：`upload.rs` 新增浏览器端压缩——图片超过 12 MB 时用 `<img>` 解码 + canvas 逐级缩到 2560/2048/1600 长边并输出 WebP，直到小于 12 MB；GIF 明确提示不压缩以免丢动画。压缩后的字节复用 `PUT /api/upload/file` 直传，进度仍按原始大小映射。头像、添加作品、照片分组、编辑作品均走统一上传器，因此全部生效；后台文案与 README 同步说明。
 
+  25. 媒体性能、缓存与清理批次（用户选定「服务端缩略图/响应式加载、gzip/安全头、孤儿上传清理、视频转码/faststart」四项，并补全照片系列与同类型排序）：
+      ① 服务端缩略图：新增 `src/thumbs.rs` 与 `/thumbs/{width}/{*path}`，只处理本地 `uploads/`、`assets/img/` 下的 jpg/jpeg/png/webp；宽度白名单 320/480/640/960/1280/1600；读取时按 EXIF 方向校正、透明区域压白底，统一输出 JPEG。缓存放 `<upload_dir>/../.thumb_cache`，ETag + 304，`Cache-Control: public, max-age=604800`；GIF（保留动画）、AVIF、SVG、远程 URL 一律回退原图。前端卡片、头像、后台作品列表、照片组缩略图墙、弹窗大图、封面预览统一用 `thumb()`/`thumb_srcset()`。验证：480 宽缩略图 51,978 B（原图 89,998 B），重复请求 304，非法宽度 400，GIF 回退 200 `image/gif`，路径穿越 404；`/portfolio` 子路径下 `/portfolio/thumbs/...` 正常。
+      ② 视频优化队列：新增 `src/video.rs`，检测到 `ffmpeg` 才启动后台 worker；已是 H.264/AAC 的只 `-c copy -movflags +faststart` 重排，其他编码转 H.264/AAC、高度上限 1080p（`libx264 -preset veryfast -crf 23`），ffprobe 60 秒、转码 4 小时超时；输出同目录 `<原文件名>.web.mp4`，原文件保留，未完成/失败/未装 ffmpeg 时公开页回退原文件。临时文件独立到 `<upload_dir>/../.transcode_tmp`，启动时清理，不再与上传分片混用。后台可开关、刷新状态、重试失败；统计只计本地 `uploads/%` 视频，避免远程种子路径被误报为待处理。验证：MP4 remux 与 WebM 全转码均写入 `done`，`moov` 在 offset 36、早于 `mdat`，确认 faststart；公开页弹窗实际加载 `uploads/test.webm.web.mp4`。
+      ③ 压缩与安全头：`tower-http` 同时启用 gzip/brotli，只压缩文本/JS/WASM/JSON 且 ≥512 B；实测 HTML、JS、WASM、CSS 返回 `content-encoding: br`，gzip 回退正常，图片/视频不压缩。新增 nosniff、Referrer-Policy、X-Frame-Options、Permissions-Policy、COOP 与 CSP；CSP 放行 Dioxus 的 inline/eval/WASM，以及 same-origin/blob/https 媒体。根路径与 `/portfolio` 子路径均用 Chromium 验证 hydration、缩略图与视频弹窗，console 无错误。
+      ④ 孤儿上传清理：新增 `src/storage.rs`，只扫描 `uploads/` 中超过 24 小时、未被 `works.image/images/s3_key/video_optimized` 引用、且非分片/转码临时文件的上传；先展示数量、占用与前几个文件名，用户确认后重新扫描再删除，并清空 `.thumb_cache`。验证：造一个 2 天前的 `orphan-old.jpg`、一个新文件和一个被作品引用的文件，扫描只报 1 个 87.9 KB；确认后仅删除旧孤儿，新文件与引用文件保留，缩略图缓存归零。
+      ⑤ 照片系列与排序：`bulk_set_series` 去掉 `media_type='video'` 限制，照片也可批量归入系列；首页照片区按系列分组（「其他照片」固定最后），卡片左上角显示系列名，后台批量工具条对照片同样可用。排序改为只与同类型的前/后一项交换，再按全局顺序重编号，视频与照片各自的相对顺序对应首页区块；后台只有同类型第一/最后一项禁用上移/下移，搜索或「精选」筛选下隐藏排序（精选为跨类型混合视图）。验证：4 个单元测试（gallery/meta_line/move_work/bulk_set_series）通过；Chromium 点击照片「上移/下移」后数据库照片顺序变化、视频相对顺序不变；照片系列 tab 切换与卡片内容一致。
+      ⑥ 预览错位修复：`Work::gallery()` 统一把封面排到第一并去重，保证卡片封面与弹窗首图一致；轮播卡片补 `key`，避免「查看更多」改变 offset 后 Dioxus 复用旧节点导致点击内容与预览不符；弹窗每次打开重置 `photo_index`，多图先缩略图墙再放大；`meta_line()` 跳过「—」占位，修复卡片出现「— · 年份」。Chromium 验证：轮播到末尾点击测试视频只加载对应优化视频；多图「美术馆光影」缩略图墙第 2 张放大为 `photo_arch_2.jpg`；关闭后再开「商业棚拍静物」不会残留上一组图片。
+      ⑦ 验证与部署：server/wasm `cargo check`、4 个单测、`dx build --release` + `prepare-assets.py` + `cargo build --release` 均通过；使用真实 ffmpeg/ffprobe 6.0 静态二进制验证 MP4/WebM；release 服务器在根路径与 `/portfolio` 子路径下用 curl + Chromium 验证缩略图、压缩、安全头、视频弹窗和照片系列/排序。Docker runtime 增加 `apk add --no-cache ca-certificates ffmpeg`；本机无系统 ffmpeg，未在容器内重复验证镜像构建。
+
 ---
 
 ## E. 验证已通过的部分（对照基准）

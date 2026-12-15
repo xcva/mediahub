@@ -234,7 +234,7 @@ pub async fn bulk_set_series(ids: Vec<i64>, series: String) -> ServerFnResult<us
     let count = state
         .db
         .bulk_set_series(&ids, &series)
-        .map_err(|e| ServerFnError::new(format!("批量设置视频系列失败: {e}")))?;
+        .map_err(|e| ServerFnError::new(format!("批量设置系列失败: {e}")))?;
     Ok(count)
 }
 
@@ -392,6 +392,79 @@ pub async fn storage_status() -> ServerFnResult<std::collections::HashMap<String
     out.insert("chunk_files".into(), chunk_files.to_string());
     out.insert("chunk_bytes".into(), chunk_bytes.to_string());
     Ok(out)
+}
+
+/// 扫描 uploads 中超过 24 小时且未被任何作品引用的文件。
+/// 只返回统计与示例，不自动删除。
+#[server(prefix = "/api")]
+pub async fn scan_orphan_uploads() -> ServerFnResult<std::collections::HashMap<String, String>> {
+    let state = require_auth()?;
+    let report = crate::storage::scan_orphans(&state.db, &state.cfg)
+        .await
+        .map_err(ServerFnError::new)?;
+    let mut out = std::collections::HashMap::new();
+    out.insert("files".into(), report.files.to_string());
+    out.insert("bytes".into(), report.bytes.to_string());
+    out.insert("summary".into(), report.summary());
+    out.insert("samples".into(), report.samples.join("\n"));
+    Ok(out)
+}
+
+/// 用户二次确认后，删除未引用文件；内部会重新扫描，避免使用过期列表。
+#[server(prefix = "/api")]
+pub async fn cleanup_orphan_uploads(confirm: bool) -> ServerFnResult<std::collections::HashMap<String, String>> {
+    let state = require_auth()?;
+    if !confirm {
+        return Err(ServerFnError::new("请确认后再清理"));
+    }
+    let report = crate::storage::cleanup_orphans(&state.db, &state.cfg)
+        .await
+        .map_err(ServerFnError::new)?;
+    let mut out = std::collections::HashMap::new();
+    out.insert("files".into(), report.files.to_string());
+    out.insert("bytes".into(), report.bytes.to_string());
+    out.insert("summary".into(), report.summary());
+    Ok(out)
+}
+
+/// 视频优化队列状态：ffmpeg 是否可用、开关与各状态数量。
+#[server(prefix = "/api")]
+pub async fn transcode_status() -> ServerFnResult<std::collections::HashMap<String, String>> {
+    let state = require_auth()?;
+    let counts = state
+        .db
+        .transcode_counts()
+        .map_err(|e| ServerFnError::new(format!("读取转码状态失败: {e}")))?;
+    let pending = counts.get("").copied().unwrap_or(0) + counts.get("queued").copied().unwrap_or(0);
+    let mut out = std::collections::HashMap::new();
+    out.insert(
+        "ffmpeg".into(),
+        crate::video::ffmpeg_version().await.unwrap_or_default(),
+    );
+    out.insert(
+        "enabled".into(),
+        state
+            .db
+            .get_setting("video_transcode")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "1".into()),
+    );
+    out.insert("pending".into(), pending.to_string());
+    out.insert("running".into(), counts.get("running").copied().unwrap_or(0).to_string());
+    out.insert("done".into(), counts.get("done").copied().unwrap_or(0).to_string());
+    out.insert("failed".into(), counts.get("failed").copied().unwrap_or(0).to_string());
+    Ok(out)
+}
+
+/// 重新排队失败的视频；成功返回影响行数。
+#[server(prefix = "/api")]
+pub async fn retry_failed_transcodes() -> ServerFnResult<usize> {
+    let state = require_auth()?;
+    state
+        .db
+        .retry_failed_transcodes()
+        .map_err(|e| ServerFnError::new(format!("重新排队失败: {e}")))
 }
 
 #[server(prefix = "/api")]

@@ -35,6 +35,8 @@ impl Database {
                 image TEXT NOT NULL DEFAULT '',
                 images TEXT NOT NULL DEFAULT '',
                 s3_key TEXT NOT NULL DEFAULT '',
+                video_optimized TEXT NOT NULL DEFAULT '',
+                transcode_status TEXT NOT NULL DEFAULT '',
                 featured INTEGER NOT NULL DEFAULT 1,
                 sort_order INTEGER NOT NULL DEFAULT 0
              );
@@ -61,11 +63,29 @@ impl Database {
             "ALTER TABLE works ADD COLUMN images TEXT NOT NULL DEFAULT ''",
             [],
         );
-        // 兼容旧库：视频系列列
+        // 兼容旧库：系列/合集列
         let _ = conn.execute(
             "ALTER TABLE works ADD COLUMN series TEXT NOT NULL DEFAULT ''",
             [],
         );
+        // 兼容旧库：转码产物与状态（后台视频优化队列使用）
+        let _ = conn.execute(
+            "ALTER TABLE works ADD COLUMN video_optimized TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE works ADD COLUMN transcode_status TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        // 首页排序/精选查询与转码队列的覆盖索引；老库启动时补齐。
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_works_sort
+                 ON works(sort_order, id);
+             CREATE INDEX IF NOT EXISTS idx_works_featured_sort
+                 ON works(featured, sort_order, id);
+             CREATE INDEX IF NOT EXISTS idx_works_transcode
+                 ON works(media_type, transcode_status);",
+        )?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -115,7 +135,10 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE works SET title=?2, full_title=?3, media_type=?4, category=?5, series=?6, year=?7, duration=?8,
-                    specs=?9, description=?10, image=?11, images=?12, s3_key=?13, featured=?14, sort_order=?15
+                    specs=?9, description=?10, image=?11, images=?12, s3_key=?13,
+                    video_optimized=CASE WHEN s3_key<>?13 THEN '' ELSE video_optimized END,
+                    transcode_status=CASE WHEN s3_key<>?13 THEN '' ELSE transcode_status END,
+                    featured=?14, sort_order=?15
              WHERE id=?1",
             params![w.id, w.title, w.full_title, w.media_type, w.category, w.series, w.year, w.duration, w.specs,
                     w.desc, w.image, w.images, w.s3_key, w.featured as i32, w.sort_order],
@@ -170,11 +193,14 @@ impl Database {
 
     /// 上移/下移一个作品，并把整张表的 sort_order 重新编号为 0..n。
     /// 返回 false 表示已经在边界或作品不存在。
+    /// 在同一媒体类型（视频 / 照片）内上下移动。
+    /// 前端把视频与照片分成两个区块，各自按 sort_order 展示；
+    /// 因此在全局有序表里只与该类型的相邻项交换，另一类作品的相对顺序不变。
     pub fn move_work(&self, id: i64, up: bool) -> SqlResult<bool> {
         let mut conn = self.conn.lock().unwrap();
-        let rows: Vec<(i64, i32)> = {
-            let mut stmt = conn
-                .prepare("SELECT id, sort_order FROM works ORDER BY sort_order ASC, id ASC")?;
+        let rows: Vec<(i64, String)> = {
+            let mut stmt =
+                conn.prepare("SELECT id, media_type FROM works ORDER BY sort_order ASC, id ASC")?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<SqlResult<Vec<_>>>()?;
@@ -183,12 +209,17 @@ impl Database {
         let Some(pos) = rows.iter().position(|(wid, _)| *wid == id) else {
             return Ok(false);
         };
+        let media_type = rows[pos].1.clone();
+        // 找同类型的前一项 / 后一项，跳过穿插在中间的另一类作品。
         let target = if up {
-            pos.checked_sub(1)
-        } else if pos + 1 < rows.len() {
-            Some(pos + 1)
+            rows[..pos]
+                .iter()
+                .rposition(|(_, t)| t == &media_type)
         } else {
-            None
+            rows[pos + 1..]
+                .iter()
+                .position(|(_, t)| t == &media_type)
+                .map(|i| pos + 1 + i)
         };
         let Some(target) = target else {
             return Ok(false);
@@ -206,19 +237,102 @@ impl Database {
         Ok(true)
     }
 
-    /// 批量设置视频系列，单事务提交，仅更新视频作品，返回实际影响行数。
+    /// 批量设置系列/合集，单事务提交，视频与照片都可归组，返回实际影响行数。
     pub fn bulk_set_series(&self, ids: &[i64], series: &str) -> SqlResult<usize> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut changed = 0usize;
         for id in ids {
             changed += tx.execute(
-                "UPDATE works SET series=?2 WHERE id=?1 AND media_type='video'",
+                "UPDATE works SET series=?2 WHERE id=?1",
                 params![id, series],
             )?;
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    // ---------- 视频优化队列 ----------
+    /// 取下一个待转码的本地视频。远程路径（S3/CDN）不处理。
+    pub fn next_transcode_candidate(&self) -> SqlResult<Option<(i64, String)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, s3_key FROM works
+             WHERE media_type='video'
+               AND video_optimized=''
+               AND transcode_status IN ('', 'queued')
+               AND s3_key LIKE 'uploads/%'
+             ORDER BY id ASC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+    }
+
+    pub fn set_transcode_running(&self, id: i64) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE works SET transcode_status='running' WHERE id=?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_transcode(&self, id: i64, optimized: &str) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE works SET video_optimized=?2, transcode_status='done' WHERE id=?1",
+            params![id, optimized],
+        )?;
+        Ok(())
+    }
+
+    pub fn fail_transcode(&self, id: i64) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE works SET transcode_status='failed' WHERE id=?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// 进程重启时把上次中断的 running 任务放回队列，避免永远卡住。
+    pub fn reset_interrupted_transcodes(&self) -> SqlResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE works SET transcode_status=''
+             WHERE transcode_status='running' AND s3_key LIKE 'uploads/%'",
+            [],
+        )?)
+    }
+
+    pub fn retry_failed_transcodes(&self) -> SqlResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE works SET transcode_status=''
+             WHERE transcode_status='failed' AND s3_key LIKE 'uploads/%'",
+            [],
+        )?)
+    }
+
+    /// 按状态统计本地视频（`uploads/%`），供后台存储面板展示。
+    /// 远程/S3 路径不参与自动优化，不能计入「待处理」。
+    pub fn transcode_counts(&self) -> SqlResult<std::collections::HashMap<String, usize>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT transcode_status, COUNT(*) FROM works
+             WHERE media_type='video' AND s3_key LIKE 'uploads/%'
+             GROUP BY transcode_status",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
     }
 
     /// 批量删除作品，单事务提交，返回实际删除行数。
@@ -259,6 +373,8 @@ impl Database {
             image: row.get("image")?,
             images: row.get::<_, String>("images").unwrap_or_default(),
             s3_key: row.get("s3_key")?,
+            video_optimized: row.get::<_, String>("video_optimized").unwrap_or_default(),
+            transcode_status: row.get::<_, String>("transcode_status").unwrap_or_default(),
             featured: row.get::<_, i32>("featured")? != 0,
             sort_order: row.get("sort_order")?,
         })
@@ -362,7 +478,8 @@ pub fn seed_if_empty(db: &Database) -> SqlResult<()> {
             series: String::new(),
             year: s.4.into(), duration: s.5.into(), specs: s.6.into(), desc: s.7.into(),
             image: s.8.into(), images: group_images(s.0, s.8),
-            s3_key: s.9.into(), featured: true, sort_order: i as i32,
+            s3_key: s.9.into(), video_optimized: String::new(),
+            transcode_status: String::new(), featured: true, sort_order: i as i32,
         })?;
     }
     db.backfill_group_images()?;
@@ -377,6 +494,8 @@ pub fn seed_if_empty(db: &Database) -> SqlResult<()> {
         ("show_videos", "1"),
         ("show_photos", "1"),
         ("minimal_cards", "1"),
+        // 有 ffmpeg 时自动把本地视频转为 H.264/AAC + faststart 派生版本。
+        ("video_transcode", "1"),
         // 存储后端：local = 文件存服务器 uploads 目录（真实可用，默认）；s3 = 仅保留配置占位。
         ("storage_backend", "local"),
         ("s3_enabled", "0"),
@@ -394,4 +513,66 @@ pub fn seed_if_empty(db: &Database) -> SqlResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn insert(db: &Database, title: &str, media_type: &str, sort_order: i32) -> i64 {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO works(title,media_type,sort_order) VALUES (?1,?2,?3)",
+            params![title, media_type, sort_order],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn ids_by_type(db: &Database, media_type: &str) -> Vec<i64> {
+        db.list_works(false)
+            .unwrap()
+            .into_iter()
+            .filter(|w| w.media_type == media_type)
+            .map(|w| w.id)
+            .collect()
+    }
+
+    #[test]
+    fn move_work_only_reorders_same_media_type() {
+        let db = Database::open(std::path::Path::new(":memory:")).unwrap();
+        let v1 = insert(&db, "v1", "video", 0);
+        let p1 = insert(&db, "p1", "photo", 1);
+        let v2 = insert(&db, "v2", "video", 2);
+        let p2 = insert(&db, "p2", "photo", 3);
+
+        // 视频上移只和上一个视频交换，照片顺序保持不变。
+        assert!(db.move_work(v2, true).unwrap());
+        assert_eq!(ids_by_type(&db, "video"), vec![v2, v1]);
+        assert_eq!(ids_by_type(&db, "photo"), vec![p1, p2]);
+        assert!(!db.move_work(v2, true).unwrap());
+
+        // 照片下移也只影响照片组。
+        assert!(db.move_work(p1, false).unwrap());
+        assert_eq!(ids_by_type(&db, "photo"), vec![p2, p1]);
+        assert_eq!(ids_by_type(&db, "video"), vec![v2, v1]);
+    }
+
+    #[test]
+    fn bulk_set_series_updates_videos_and_photos() {
+        let db = Database::open(std::path::Path::new(":memory:")).unwrap();
+        let video = insert(&db, "v1", "video", 0);
+        let photo = insert(&db, "p1", "photo", 1);
+        assert_eq!(
+            db.bulk_set_series(&[video, photo], "城市系列").unwrap(),
+            2
+        );
+        let series: Vec<String> = db
+            .list_works(false)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.series)
+            .collect();
+        assert_eq!(series, vec!["城市系列", "城市系列"]);
+    }
 }

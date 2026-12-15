@@ -61,6 +61,38 @@ pub fn asset(path: &str) -> String {
     }
 }
 
+/// 是否能走服务端缩略图：仅本地 jpg/png/webp。GIF 保留动画，直接回源。
+fn thumbable(path: &str) -> bool {
+    let p = path.trim().trim_start_matches("./").trim_start_matches('/');
+    if !(p.starts_with("uploads/") || p.starts_with("assets/img/")) {
+        return false;
+    }
+    let ext = p.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp")
+}
+
+/// 卡片/列表缩略图 URL；非本地图片或动图自动回退原地址。
+pub fn thumb(path: &str, width: u32) -> String {
+    let p = path.trim().trim_start_matches("./").trim_start_matches('/');
+    if !thumbable(p) {
+        return asset(path);
+    }
+    asset(&format!("thumbs/{width}/{p}"))
+}
+
+/// 响应式候选：480 / 960 / 1600 三档；浏览器按容器与 DPR 只下载合适的一档。
+pub fn thumb_srcset(path: &str) -> String {
+    if !thumbable(path) {
+        return String::new();
+    }
+    format!(
+        "{} 480w, {} 960w, {} 1600w",
+        thumb(path, 480),
+        thumb(path, 960),
+        thumb(path, 1600)
+    )
+}
+
 #[component]
 pub fn Showcase() -> Element {
     let works_future = use_server_future(|| list_works(true))?;
@@ -173,7 +205,7 @@ pub fn Showcase() -> Element {
                 div { class: "w-full max-w-7xl mx-auto px-gutter-md sm:px-gutter-lg min-h-16 py-gutter-sm sm:py-0 flex flex-wrap sm:flex-nowrap items-center justify-between gap-gutter-sm sm:gap-gutter-lg",
                     div { class: "flex items-center gap-gutter-sm sm:gap-gutter-md min-w-0",
                         div { class: "w-8 h-8 sm:w-9 sm:h-9 rounded-full overflow-hidden border border-light-outline-variant shrink-0 bg-light-surface-container",
-                            img { src: asset(&avatar), alt: "职业形象照", class: "w-full h-full object-cover object-top scale-110 origin-top" }
+                            img { src: thumb(&avatar, 320), alt: "职业形象照", loading: "lazy", decoding: "async", class: "w-full h-full object-cover object-top scale-110 origin-top" }
                         }
                         div { class: "flex items-baseline gap-gutter-sm min-w-0",
                             h1 { class: "font-headline text-title-md sm:text-headline-md text-light-on-surface truncate", "{display_name} · 作品集" }
@@ -196,7 +228,7 @@ pub fn Showcase() -> Element {
                         minimal: minimal,
                         tone: BadgeTone::Primary,
                         works: videos.clone(),
-                        series: group_videos(&videos),
+                        series: group_by_series(&videos, "其他视频"),
                         on_open: move |w: Work| {
                             photo_index.set(0);
                             lightbox.set(true); // 视频单媒体，直接放大
@@ -211,7 +243,7 @@ pub fn Showcase() -> Element {
                         minimal: minimal,
                         tone: BadgeTone::Secondary,
                         works: photos.clone(),
-                        series: vec![],
+                        series: group_by_series(&photos, "其他照片"),
                         on_open: move |w: Work| {
                             photo_index.set(0);
                             // 多图先展示缩略图墙，单图直接放大。
@@ -269,12 +301,16 @@ pub fn Showcase() -> Element {
                                         onclick: move |_| { photo_index.set(i); lightbox.set(true); },
                                         // 背景用同一张图模糊铺满，主体完整显示不裁切，竖图也不留突兀白边。
                                         img {
-                                            src: asset(p), alt: "", "aria-hidden": "true",
+                                            src: thumb(p, 480), srcset: thumb_srcset(p),
+                                            sizes: "(min-width: 768px) 22vw, 45vw",
+                                            alt: "", "aria-hidden": "true",
                                             loading: "lazy", decoding: "async",
                                             class: "absolute inset-0 w-full h-full object-cover scale-110 blur-sm opacity-60 pointer-events-none",
                                         }
                                         img {
-                                            src: asset(p), alt: "{w.title} {i+1}",
+                                            src: thumb(p, 480), srcset: thumb_srcset(p),
+                                            sizes: "(min-width: 768px) 22vw, 45vw",
+                                            alt: "{w.title} {i+1}",
                                             loading: "lazy", decoding: "async",
                                             class: "relative z-10 w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]",
                                         }
@@ -294,8 +330,8 @@ pub fn Showcase() -> Element {
                         div { class: "relative w-full aspect-video flex items-center justify-center overflow-hidden", "data-photo-frame": "1",
                             if w.media_type == "video" {
                                 video {
-                                    src: asset(if w.s3_key.is_empty() { &w.image } else { &w.s3_key }),
-                                    poster: asset(&w.image),
+                                    src: asset(w.video_src()),
+                                    poster: thumb(&w.image, 960),
                                     controls: true,
                                     autoplay: true,
                                     playsinline: true,
@@ -303,7 +339,11 @@ pub fn Showcase() -> Element {
                                     class: "w-full h-full object-contain",
                                 }
                             } else {
-                                img { src: asset(&current), alt: "{w.title}", class: "w-full h-full object-contain" }
+                                img {
+                                    src: thumb(&current, 960), srcset: thumb_srcset(&current),
+                                    sizes: "90vw", alt: "{w.title}", decoding: "async",
+                                    class: "w-full h-full object-contain",
+                                }
                             }
                             if w.media_type == "photo" && total > 1 {
                                 button {
@@ -333,20 +373,20 @@ pub fn Showcase() -> Element {
         }
     }
 }
-/// 按系列给视频分组：空系列统一归到「其他视频」并排在最后。
-fn group_videos(videos: &[Work]) -> Vec<(String, Vec<Work>)> {
+/// 按系列给作品分组：空系列统一归到 `fallback`（如「其他视频」「其他照片」）并排在最后。
+fn group_by_series(works: &[Work], fallback: &str) -> Vec<(String, Vec<Work>)> {
     let mut groups: Vec<(String, Vec<Work>)> = Vec::new();
-    for w in videos {
+    for w in works {
         let series = w.series.trim();
-        let key = if series.is_empty() { "其他视频" } else { series };
+        let key = if series.is_empty() { fallback } else { series };
         if let Some((_, items)) = groups.iter_mut().find(|(name, _)| name == key) {
             items.push(w.clone());
         } else {
             groups.push((key.to_string(), vec![w.clone()]));
         }
     }
-    // 「其他视频」固定排最后，其余系列保持作品排序中的首次出现顺序。
-    groups.sort_by_key(|(name, _)| name == "其他视频");
+    // 未分组固定排最后，其余系列保持作品排序中的首次出现顺序。
+    groups.sort_by_key(|(name, _)| name == fallback);
     groups
 }
 
@@ -414,7 +454,7 @@ fn Section(
                     h2 { class: "font-headline text-headline-md text-light-on-surface", "{heading}" }
                 }
                 if has_series {
-                    div { class: "flex flex-wrap items-center gap-gutter-xs", role: "tablist", "aria-label": "视频系列",
+                    div { class: "flex flex-wrap items-center gap-gutter-xs", role: "tablist", "aria-label": "作品系列",
                         button {
                             r#type: "button",
                             role: "tab",
@@ -445,13 +485,16 @@ fn Section(
                 div { class: "grid grid-cols-2 {grid_cols} gap-gutter-sm sm:gap-gutter-lg items-stretch", "data-carousel-grid": id,
                     for w in visible {
                     article {
+                        key: "{w.id}",
                         class: "media-card group cursor-pointer flex flex-col gap-gutter-sm sm:gap-gutter-md",
                         onclick: move |_| on_open.call(w.clone()),
                         if w.media_type == "video" {
                             div { class: "relative aspect-video rounded-md bg-light-surface-container overflow-hidden shadow-sm group-hover:shadow-md transition-shadow duration-surface-enter",
                                 // 卡片只显示封面，不加载也不播放视频；点击后才在预览弹窗里播放。
                                 img {
-                                    src: asset(&w.image),
+                                    src: thumb(&w.image, 480),
+                                    srcset: thumb_srcset(&w.image),
+                                    sizes: "(min-width: 1024px) 25vw, (min-width: 640px) 50vw, 100vw",
                                     alt: "{w.title}",
                                     loading: "lazy",
                                     decoding: "async",
@@ -474,17 +517,29 @@ fn Section(
                             }
                         } else {
                             div { class: "relative aspect-[16/10] rounded-md bg-light-surface-container overflow-hidden shadow-sm group-hover:shadow-md transition-shadow duration-surface-enter",
-                                img { src: asset(&w.image), alt: "{w.title}", loading: "lazy", decoding: "async", class: "mh-card-img w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter" }
+                                img {
+                                    src: thumb(&w.image, 480),
+                                    srcset: thumb_srcset(&w.image),
+                                    sizes: "(min-width: 1024px) 25vw, (min-width: 640px) 50vw, 100vw",
+                                    alt: "{w.title}",
+                                    loading: "lazy", decoding: "async",
+                                    class: "mh-card-img w-full h-full object-cover group-hover:scale-105 transition-transform duration-surface-enter",
+                                }
                                 if w.gallery().len() > 1 {
                                     span { class: "absolute bottom-gutter-xs right-gutter-xs px-gutter-xs py-0.5 rounded bg-light-on-background/65 backdrop-blur-sm text-light-surface-container-lowest font-label text-label-sm tabular-nums",
                                         "{w.gallery().len()} 张"
                                     }
                                 }
+                                if !w.series.trim().is_empty() {
+                                    span { class: "absolute left-gutter-xs top-gutter-xs z-10 px-gutter-xs py-0.5 rounded bg-light-on-background/65 backdrop-blur-sm text-light-surface-container-lowest font-label text-label-sm pointer-events-none",
+                                        "{w.series}"
+                                    }
+                                }
                             }
                         }
                         h3 { class: "font-title text-label-lg sm:text-title-md text-light-on-surface group-hover:text-light-primary transition-colors duration-state-change", "{w.title}" }
-                        if !minimal {
-                            p { class: "font-body text-label-sm sm:text-body-md text-light-on-surface-variant", "{w.specs} · {w.year}" }
+                        if !minimal && !w.meta_line().is_empty() {
+                            p { class: "font-body text-label-sm sm:text-body-md text-light-on-surface-variant", "{w.meta_line()}" }
                         }
                     }
                 }

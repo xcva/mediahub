@@ -60,7 +60,8 @@ RUN python3 scripts/prepare-assets.py \
 FROM alpine:3.22 AS runtime
 
 # 项目使用 rustls，无需系统 libssl；ca-certificates 供 HTTPS 出站（可选）
-RUN apk add --no-cache ca-certificates \
+# ffmpeg/ffprobe：后台视频优化队列（H.264/AAC + faststart），缺失时自动回退原视频。
+RUN apk add --no-cache ca-certificates ffmpeg \
     && mkdir -p /app/data
 
 WORKDIR /app
