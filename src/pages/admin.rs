@@ -126,6 +126,7 @@ pub fn AdminPage() -> Element {
     let mut search = use_signal(String::new);
     let mut show_add = use_signal(|| false);
     let mut editing = use_signal(|| None::<Shared<Work>>);
+    let mut toast = use_signal(|| None::<String>);
     // 未保存状态提升到页面级：切换面板、关闭浏览器前统一拦截。
     let mut panel_dirty = use_signal(|| false);
     let mut add_dirty = use_signal(|| false);
@@ -133,6 +134,39 @@ pub fn AdminPage() -> Element {
     let mut pending_panel = use_signal(|| None::<Panel>);
     let mut works = use_server_future(|| list_works(false))?;
     let mut settings = use_server_future(get_settings)?;
+
+    // 统一键盘操作：ESC 关闭最上层浮层，Tab 在编辑抽屉内循环。
+    // 各弹层把自己的「关闭 / 取消」按钮标记为 data-mh-esc-close。
+    use_effect(move || {
+        let _ = dioxus::document::eval(
+            r#"(() => {
+                if (window.__mhAdminKeys) return;
+                window.__mhAdminKeys = 1;
+                document.addEventListener('keydown', e => {
+                    if (e.key === 'Escape') {
+                        const nodes = document.querySelectorAll('[data-mh-esc-close]');
+                        if (nodes.length) nodes[nodes.length - 1].click();
+                        return;
+                    }
+                    if (e.key !== 'Tab') return;
+                    const drawer = document.querySelector('[data-mh-drawer]');
+                    if (!drawer) return;
+                    const items = Array.from(drawer.querySelectorAll(
+                        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+                    )).filter(el => el.offsetParent !== null);
+                    if (!items.length) return;
+                    const first = items[0], last = items[items.length - 1];
+                    if (!drawer.contains(document.activeElement)) {
+                        e.preventDefault(); first.focus();
+                    } else if (e.shiftKey && document.activeElement === first) {
+                        e.preventDefault(); last.focus();
+                    } else if (!e.shiftKey && document.activeElement === last) {
+                        e.preventDefault(); first.focus();
+                    }
+                });
+            })()"#,
+        );
+    });
 
     // 作品与设置只在服务端数据变化时克隆一次；交互（搜索、选择、弹窗）直接复用
     // Shared 指针，避免每次渲染都整表克隆并逐字段比较 props。
@@ -232,6 +266,8 @@ pub fn AdminPage() -> Element {
     let video_count = all.iter().filter(|w| w.media_type == "video").count();
     let photo_count = all.iter().filter(|w| w.media_type == "photo").count();
     let featured_count = all.iter().filter(|w| w.featured).count();
+    // 上传弹窗与批量工具条共用同一份系列列表，避免用户手打出重复系列。
+    let upload_series_options = series_counts(&all);
     let avatar = cfg.get("avatar").cloned().unwrap_or_else(|| "assets/img/avatar.jpg".into());
     // 后台保存头像后 settings 会重新拉取；这里读取信号本身，图标即时同步。
     let icon_settings = settings;
@@ -382,6 +418,7 @@ pub fn AdminPage() -> Element {
                                 on_edit: move |w: Work| { editing_dirty.set(false); editing.set(Some(Shared::new(w))); },
                                 on_changed: move |_| works.restart(),
                                 on_retry: move |_| works.restart(),
+                                on_toast: move |m: String| toast.set(Some(m)),
                             }
                         },
                         Panel::Profile => rsx! {
@@ -435,6 +472,7 @@ pub fn AdminPage() -> Element {
         if show_add() {
             AddWorkModal {
                 upload_cfg,
+                series_options: upload_series_options.clone(),
                 on_close: move |_| { add_dirty.set(false); show_add.set(false); },
                 on_added: move |_| { add_dirty.set(false); show_add.set(false); works.restart(); },
                 on_refresh: move |_| works.restart(),
@@ -464,6 +502,10 @@ pub fn AdminPage() -> Element {
                 },
                 on_cancel: move |_| pending_panel.set(None),
             }
+        }
+
+        if let Some(message) = toast() {
+            Toast { message, on_done: move |_| toast.set(None) }
         }
     }
 }
@@ -614,6 +656,31 @@ fn SettingsGate(error: Option<String>, on_retry: EventHandler<()>) -> Element {
     }
 }
 
+/// 轻量操作反馈：2.2 秒后自动消失，不打断当前操作。
+#[component]
+fn Toast(message: String, on_done: EventHandler<()>) -> Element {
+    // 用浏览器定时器触发关闭，server 与 wasm 都能编译；SSR 下 eval 是空操作。
+    use_effect(move || {
+        let _ = dioxus::document::eval(
+            "setTimeout(()=>{const b=document.querySelector('[data-mh-toast-close]'); if(b) b.click();},2200)",
+        );
+    });
+    rsx! {
+        div { class: "fixed bottom-gutter-md left-1/2 -translate-x-1/2 z-[90] inline-flex items-center gap-gutter-sm px-gutter-md py-gutter-xs rounded-full bg-light-on-surface text-light-surface-container-lowest shadow-lg font-body text-label-lg",
+            role: "status",
+            "{message}"
+            button {
+                "data-mh-toast-close": true,
+                r#type: "button",
+                class: "text-light-surface-container-lowest/70 hover:text-light-surface-container-lowest",
+                "aria-label": "关闭提示",
+                onclick: move |_| on_done.call(()),
+                "×"
+            }
+        }
+    }
+}
+
 #[component]
 fn ConfirmDialog(
     title: &'static str,
@@ -637,6 +704,7 @@ fn ConfirmDialog(
                 div { class: "flex flex-wrap justify-end gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant",
                     button {
                         r#type: "button",
+                        "data-mh-esc-close": true,
                         class: "px-gutter-md py-gutter-xs rounded border border-light-outline-variant text-light-on-surface-variant hover:text-light-on-surface font-body text-label-lg",
                         onclick: move |_| on_cancel.call(()),
                         "继续编辑"
@@ -669,6 +737,7 @@ fn WorksPanel(
     on_edit: EventHandler<Work>,
     on_changed: EventHandler<()>,
     on_retry: EventHandler<()>,
+    on_toast: EventHandler<String>,
 ) -> Element {
     let mut selected = use_signal(HashSet::<i64>::new);
     let mut confirming_delete = use_signal(|| false);
@@ -681,16 +750,7 @@ fn WorksPanel(
     let mut drag_over_series = use_signal(String::new);
     // 已有系列按首页 tab 的顺序（作品排序中的首次出现）展示，避免手打造成重复组。
     let ungrouped_count = all.iter().filter(|w| w.series.trim().is_empty()).count();
-    let mut series_options: Vec<(String, usize)> = Vec::new();
-    for w in all.iter() {
-        let name = w.series.trim();
-        if name.is_empty() { continue; }
-        if let Some(entry) = series_options.iter_mut().find(|(n, _)| n.as_str() == name) {
-            entry.1 += 1;
-        } else {
-            series_options.push((name.to_string(), 1));
-        }
-    }
+    let series_options = series_counts(&all);
     let rows_memo = use_memo(move || {
         let active = series_filter();
         Shared::new(if active.is_empty() {
@@ -738,6 +798,9 @@ fn WorksPanel(
         }
     });
     let ids: Vec<i64> = page_rows.iter().map(|w| w.id).collect();
+    let scope_ids: Vec<i64> = rows.iter().map(|w| w.id).collect();
+    let scope_for_all = scope_ids.clone();
+    let scope_for_table = scope_ids.clone();
     // 网格卡片把 id 与作品各自拥有，事件闭包不用借用列表元素。
     let grid_items: Vec<(i64, Shared<Work>)> =
         page_rows.iter().map(|w| (w.id, Shared::new((*w).clone()))).collect();
@@ -747,8 +810,14 @@ fn WorksPanel(
         if ids.len() == 1 && picked.contains(&ids[0]) {
             ids = picked.into_iter().collect();
         }
+        let clear = series.is_empty();
+        let series_label = if clear {
+            "已移出系列".to_string()
+        } else {
+            format!("已归入「{series}」")
+        };
         spawn(async move {
-            let result = if series.is_empty() {
+            let result = if clear {
                 bulk_clear_series(ids).await.map(|_| ())
             } else {
                 bulk_set_series(ids, series).await.map(|_| ())
@@ -757,6 +826,7 @@ fn WorksPanel(
                 Ok(_) => {
                     selected.set(HashSet::new());
                     on_changed.call(());
+                    on_toast.call(series_label);
                 }
                 Err(e) => error.set(Some(format!("归组失败：{e}"))),
             }
@@ -899,12 +969,14 @@ fn WorksPanel(
                                     return;
                                 }
                                 let ids = chosen_series.clone();
+                                let label = format!("已归入「{series}」");
                                 spawn(async move {
                                     match bulk_set_series(ids, series).await {
                                         Ok(_) => {
                                             selected.set(HashSet::new());
                                             series_input.set(String::new());
                                             on_changed.call(());
+                                            on_toast.call(label);
                                         }
                                         Err(e) => error.set(Some(format!("设置系列失败：{e}"))),
                                     }
@@ -919,7 +991,11 @@ fn WorksPanel(
                                 let ids = chosen_clear_series.clone();
                                 spawn(async move {
                                     match bulk_clear_series(ids).await {
-                                        Ok(_) => { selected.set(HashSet::new()); on_changed.call(()); }
+                                        Ok(_) => {
+                                            selected.set(HashSet::new());
+                                            on_changed.call(());
+                                            on_toast.call("已移出系列".into());
+                                        }
                                         Err(e) => error.set(Some(format!("移出系列失败：{e}"))),
                                     }
                                 });
@@ -1026,6 +1102,11 @@ fn WorksPanel(
                                 error.set(Some("新系列名与原名相同".into()));
                                 return;
                             }
+                            let label = if to.is_empty() {
+                                "已移出系列".to_string()
+                            } else {
+                                format!("已重命名为「{to}」")
+                            };
                             spawn(async move {
                                 match rename_series(from, to).await {
                                     Ok(n) => {
@@ -1035,6 +1116,7 @@ fn WorksPanel(
                                         visible.set(PAGE_SIZE);
                                         selected.set(HashSet::new());
                                         on_changed.call(());
+                                        on_toast.call(label);
                                         let _ = n;
                                     }
                                     Err(e) => error.set(Some(format!("重命名系列失败：{e}"))),
@@ -1116,18 +1198,30 @@ fn WorksPanel(
             } else if view() == "grid" {
                 div { class: "flex flex-wrap items-center justify-between gap-gutter-sm",
                     span { class: "font-body text-label-lg text-light-on-surface-variant", "共 {rows.len()} 项素材" }
-                    button {
-                        r#type: "button",
-                        class: "px-gutter-sm py-gutter-xs rounded border border-light-outline-variant text-light-on-surface-variant hover:text-light-primary font-body text-label-sm",
-                        onclick: move |_| {
-                            let mut next = selected.write();
-                            if all_selected {
-                                next.clear();
-                            } else {
-                                next.extend(ids.iter().copied());
+                    div { class: "flex flex-wrap items-center gap-gutter-xs",
+                        button {
+                            r#type: "button",
+                            class: "px-gutter-sm py-gutter-xs rounded border border-light-outline-variant text-light-on-surface-variant hover:text-light-primary font-body text-label-sm",
+                            onclick: move |_| {
+                                let mut next = selected.write();
+                                if all_selected {
+                                    next.clear();
+                                } else {
+                                    next.extend(ids.iter().copied());
+                                }
+                            },
+                            if all_selected { "取消全选" } else { "全选已加载 {ids.len()} 项" }
+                        }
+                        if scope_ids.len() > ids.len() {
+                            button {
+                                r#type: "button",
+                                class: "px-gutter-sm py-gutter-xs rounded border border-light-outline-variant text-light-on-surface-variant hover:text-light-primary font-body text-label-sm",
+                                onclick: move |_| {
+                                    selected.write().extend(scope_for_all.iter().copied());
+                                },
+                                "全选全部 {scope_ids.len()} 项"
                             }
-                        },
-                        if all_selected { "取消全选" } else { "全选当前结果" }
+                        }
                     }
                 }
                 if rows.is_empty() {
@@ -1201,7 +1295,7 @@ fn WorksPanel(
                                         input {
                                             r#type: "checkbox",
                                             checked: all_selected,
-                                            "aria-label": "全选当前筛选结果",
+                                            "aria-label": "全选已加载的 {ids.len()} 项",
                                             oninput: move |e| {
                                                 let mut next = selected.write();
                                                 if e.checked() {
@@ -1212,6 +1306,16 @@ fn WorksPanel(
                                                     }
                                                 }
                                             },
+                                        }
+                                        if scope_ids.len() > ids.len() {
+                                            button {
+                                                r#type: "button",
+                                                class: "mt-1 w-full font-label text-label-sm text-light-primary hover:underline",
+                                                onclick: move |_| {
+                                                    selected.write().extend(scope_for_table.iter().copied());
+                                                },
+                                                "全选全部 {scope_ids.len()}"
+                                            }
                                         }
                                     }
                                     th { class: "py-gutter-sm px-gutter-sm sm:px-gutter-md font-label text-label-sm text-light-on-surface-variant", "作品" }
@@ -1320,6 +1424,7 @@ fn WorksPanel(
                                     visible.set(PAGE_SIZE);
                                     selected.set(HashSet::new());
                                     on_changed.call(());
+                                    on_toast.call("已移出系列".into());
                                 }
                                 Err(e) => error.set(Some(format!("移出系列失败：{e}"))),
                             }
@@ -2820,6 +2925,7 @@ fn ImageGroupEditor(
                             r#type: "button",
                             class: "absolute right-gutter-sm top-gutter-sm z-10 inline-flex items-center justify-center w-9 h-9 rounded-full bg-white/10 text-white hover:bg-white/20 transition-colors duration-state-change",
                             "aria-label": "关闭预览",
+                            "data-mh-esc-close": true,
                             onclick: move |e: Event<MouseData>| { e.stop_propagation(); preview.set(None); },
                             {icon(Icon::Close, "w-5 h-5")}
                         }
@@ -2885,6 +2991,7 @@ fn ImageGroupEditor(
 #[component]
 fn AddWorkModal(
     upload_cfg: UploadConfig,
+    series_options: Vec<(String, usize)>,
     on_close: EventHandler<()>,
     on_added: EventHandler<()>,
     on_refresh: EventHandler<()>,
@@ -2898,12 +3005,14 @@ fn AddWorkModal(
     let big_hint = use_signal(|| None::<String>);
     let mut dragging = use_signal(|| false);
     let mut queue = use_signal(Vec::<dioxus::html::FileData>::new);
+    let mut rejected = use_signal(Vec::<String>::new);
     let mut upload_series = use_signal(String::new);
 
     // 上传中禁止关闭弹窗：组件卸载会取消 Dioxus 的 spawn 任务，
     // 留下写到一半的分片与无法回收的内存。队列中未上传的文件也算待处理内容。
     let busy = upload_status.read().active;
     let queued = !queue.read().is_empty();
+    let rejected_now = rejected.read().clone();
     let mut confirm_close = use_signal(|| false);
     use_effect(move || on_dirty.call(!queue.read().is_empty()));
 
@@ -2925,6 +3034,7 @@ fn AddWorkModal(
                         p { class: "font-label text-label-sm text-light-on-surface-variant", "拖入或选择图片 / 视频，确认队列后统一入库" }
                     }
                     button {
+                        "data-mh-esc-close": true,
                         class: "p-gutter-xs rounded text-light-on-surface-variant hover:text-light-on-surface disabled:opacity-40",
                         disabled: busy,
                         title: if busy { "上传中，完成前不能关闭" } else { "关闭" },
@@ -2938,6 +3048,22 @@ fn AddWorkModal(
                         div { class: "flex flex-col gap-gutter-sm",
                             span { class: "font-label text-label-sm text-light-on-surface-variant", "选择或拖入图片 / 视频（可多选）" }
                             Field { label: "系列 / 合集（可选）", value: upload_series(), on_input: move |v| upload_series.set(v) }
+                            if !series_options.is_empty() {
+                                div { class: "flex flex-wrap items-center gap-gutter-xs",
+                                    span { class: "font-label text-label-sm text-light-on-surface-variant", "已有系列：" }
+                                    for (name, _) in series_options.iter().take(8) {
+                                        button {
+                                            r#type: "button",
+                                            class: "px-gutter-xs py-0.5 rounded-full border border-light-outline-variant text-light-on-surface-variant hover:border-light-primary hover:text-light-primary font-label text-label-sm",
+                                            onclick: {
+                                                let name = name.clone();
+                                                move |_| upload_series.set(name.clone())
+                                            },
+                                            "{name}"
+                                        }
+                                    }
+                                }
+                            }
                             p { class: "font-body text-label-sm text-light-on-surface-variant", "本批上传的图片和视频都会归入同一系列，首页按系列分组；留空则归入「其他照片 / 其他视频」。" }
                             div {
                                 class: if dragging() { "flex flex-col items-center justify-center gap-gutter-xs rounded-lg border-2 border-dashed border-light-primary bg-light-primary-container text-light-on-primary-container px-gutter-md py-gutter-lg text-center transition-colors duration-state-change" } else { "flex flex-col items-center justify-center gap-gutter-xs rounded-lg border-2 border-dashed border-light-outline-variant bg-light-surface-container-low text-light-on-surface-variant px-gutter-md py-gutter-lg text-center transition-colors duration-state-change" },
@@ -2951,11 +3077,7 @@ fn AddWorkModal(
                                     e.prevent_default();
                                     dragging.set(false);
                                     if busy { return; }
-                                    let mut next = queue.write();
-                                    for file in e.files() {
-                                        let dup = next.iter().any(|f| f.name() == file.name() && f.size() == file.size());
-                                        if !dup { next.push(file); }
-                                    }
+                                    enqueue_upload_files(queue, rejected, e.files());
                                 },
                                 {icon(Icon::CloudUpload, "w-8 h-8")}
                                 p { class: "font-body text-body-md", "把图片或视频拖到这里" }
@@ -2967,11 +3089,7 @@ fn AddWorkModal(
                                         disabled: busy,
                                         onchange: move |e: Event<FormData>| {
                                             if busy { return; }
-                                            let mut next = queue.write();
-                                            for file in e.files() {
-                                                let dup = next.iter().any(|f| f.name() == file.name() && f.size() == file.size());
-                                                if !dup { next.push(file); }
-                                            }
+                                            enqueue_upload_files(queue, rejected, e.files());
                                         },
                                     }
                                 }
@@ -2988,7 +3106,7 @@ fn AddWorkModal(
                                         r#type: "button",
                                         disabled: busy,
                                         class: "text-light-on-surface-variant hover:text-light-error font-body text-label-sm disabled:opacity-40",
-                                        onclick: move |_| queue.set(Vec::new()),
+                                        onclick: move |_| { queue.set(Vec::new()); rejected.set(Vec::new()); },
                                         "清空队列"
                                     }
                                 }
@@ -3010,6 +3128,20 @@ fn AddWorkModal(
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+                        if !rejected_now.is_empty() {
+                            div { class: "rounded border border-light-error/40 bg-light-error/5 px-gutter-sm py-gutter-xs flex flex-col gap-1",
+                                span { class: "font-body text-label-lg text-light-error", "以下文件未加入队列：" }
+                                for reason in rejected_now.iter() {
+                                    p { class: "font-label text-label-sm text-light-error", "{reason}" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "self-start font-body text-label-sm text-light-on-surface-variant hover:text-light-error",
+                                    onclick: move |_| rejected.set(Vec::new()),
+                                    "清除提示"
                                 }
                             }
                         }
@@ -3038,6 +3170,7 @@ fn AddWorkModal(
                                     let files = queue.read().clone();
                                     if files.is_empty() { return; }
                                     queue.set(Vec::new());
+                                    rejected.set(Vec::new());
                                     upload_err.set(None);
                                     let series = upload_series();
                                     let handle = upload_handle.clone();
@@ -3169,6 +3302,46 @@ fn split_uploadable(files: &[dioxus::html::FileData]) -> (Vec<dioxus::html::File
         }
     }
     (accepted, problems)
+}
+
+/// 文件进入上传队列时就过滤非法项，并把原因即时反馈给用户，
+/// 不用等到点「开始上传」才发现格式或体积问题。
+fn enqueue_upload_files(
+    mut queue: Signal<Vec<dioxus::html::FileData>>,
+    mut rejected: Signal<Vec<String>>,
+    files: Vec<dioxus::html::FileData>,
+) {
+    let (accepted, problems) = split_uploadable(&files);
+    if !problems.is_empty() {
+        let mut seen = rejected.write();
+        for problem in problems {
+            if !seen.contains(&problem) {
+                seen.push(problem);
+            }
+        }
+    }
+    let mut next = queue.write();
+    for file in accepted {
+        let dup = next.iter().any(|f| f.name() == file.name() && f.size() == file.size());
+        if !dup {
+            next.push(file);
+        }
+    }
+}
+
+/// 统计每个系列的作品数，顺序与首页 tab 一致（作品排序中的首次出现）。
+fn series_counts(works: &[Work]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for w in works {
+        let name = w.series.trim();
+        if name.is_empty() { continue; }
+        if let Some(entry) = out.iter_mut().find(|(n, _)| n.as_str() == name) {
+            entry.1 += 1;
+        } else {
+            out.push((name.to_string(), 1));
+        }
+    }
+    out
 }
 
 /// 共享的文件处理：选择框与拖拽区都走这里，标题默认取文件名（去掉扩展名）。
@@ -3367,6 +3540,13 @@ fn EditWorkModal(
         on_dirty.call(dirty);
     });
 
+    // 抽屉打开后把焦点交给第一个可编辑字段，Tab 由页面级监听限制在抽屉内。
+    use_effect(move || {
+        let _ = dioxus::document::eval(
+            r#"requestAnimationFrame(()=>{const el=document.querySelector('[data-mh-drawer] input:not([disabled])'); if(el) el.focus();})"#,
+        );
+    });
+
     // 用户重新编辑字段后清掉上一次的校验提示，避免旧错误一直挂着。
     use_effect(move || {
         let _ = (title(), series(), image(), images());
@@ -3389,6 +3569,7 @@ fn EditWorkModal(
                 if dirty { confirm_close.set(true); } else { on_close.call(()); }
             },
             div {
+                "data-mh-drawer": true,
                 class: "mh-drawer-in w-full sm:w-[min(1100px,94vw)] h-full bg-light-surface-container-lowest border-l border-light-outline-variant flex flex-col shadow-2xl overflow-hidden",
                 onclick: move |e: Event<MouseData>| e.stop_propagation(),
 
@@ -3413,6 +3594,7 @@ fn EditWorkModal(
                             "预览"
                         }
                         button {
+                            "data-mh-esc-close": true,
                             class: "p-gutter-xs rounded text-light-on-surface-variant hover:text-light-on-surface disabled:opacity-40",
                             disabled: busy,
                             title: if busy { "上传中，完成前不能关闭" } else { "关闭" },
